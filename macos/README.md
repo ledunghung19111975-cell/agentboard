@@ -9,7 +9,8 @@
 - **历史归档只读视图**：顶栏时钟按钮或 `⌘⇧A` 打开「历史归档」面板（`860×580` Sheet），支持全部/已通过/已作废筛选、关键词搜索、键盘上下选择；右侧只读详情可打开 / 访达定位 / QuickLook 预览历史产物。`archive/done/` 只读不可变，无任何编辑或反归档入口。
 - **产物安全预览**：QuickLook 前必须先过 Go 引擎 `resolve_artifact` 七步校验 + 本地可执行/脚本/安装包风险检查，命中风险一律不预览不打开，降级为访达定位。
 - **开机自启**：基于 `SMAppService.mainApp` 的登录项开关（主窗口与 Popover 的 `···` 菜单）；注册后需在「系统设置 → 通用 → 登录项」批准。注意 ad-hoc 签名每次重编 CDHash 都会变，可能使已注册登录项失效——长期使用请按上文配置 `AGENTBOARD_SIGN_IDENTITY` 自签证书。
-- **实时自动刷新**：原生 `FSEventStream`（白名单仅监听 `tasks/T-*.md`、`archive/*/T-*.md` 与 `config.toml`，忽略 `.lock` 与 `.tmp`）+ 30 秒兜底。
+- **实时自动刷新**：原生 `FSEventStream`（白名单仅监听 `tasks/T-*.md`、`archive/*/T-*.md` 与 `config.toml`，忽略 `.lock` 与 `.tmp`）+ 30 秒兜底。v1.3 的 Hook 感知在数据目录新增 `events.jsonl` 与 `hook_cursors/`，两者天然不在白名单内，不会触发多余刷新。
+- **一键接入**：在终端运行 `agentboard enable` 即可把公共 CLI 的 MCP 与感知 Hook 托管接入 Claude Code / Codex / Antigravity / ZCode（`agentboard status` 体检、`disable` 撤回）；绝不要把本 App 内置的 `Contents/Helpers/agentboard` 写进任何客户端配置——`enable` 会自动拦截该路径。
 - **构建隔离**：`AgentBoard.app/Contents/Helpers/agentboard` 单独使用 `-tags appapi` 编译；公共 CLI/MCP（`~/.local/bin/agentboard`）默认不编入 `app-api`，保持非 TTY 验收闸门完整。
 
 ## 环境要求

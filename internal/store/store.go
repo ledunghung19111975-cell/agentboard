@@ -4,6 +4,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -99,7 +100,12 @@ type Tx struct {
 
 // WithLock 独占数据目录后执行 fn。读写任务文件的入口都必须经过它。
 func (s *Store) WithLock(fn func(tx *Tx) error) error {
-	unlock, err := s.acquire()
+	return s.WithLockContext(context.Background(), fn)
+}
+
+// WithLockContext 与 WithLock 相同，但在等待目录锁期间响应 ctx 取消/截止时间（如 Hook 500ms 预算）。
+func (s *Store) WithLockContext(ctx context.Context, fn func(tx *Tx) error) error {
+	unlock, err := s.acquireContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -107,8 +113,11 @@ func (s *Store) WithLock(fn func(tx *Tx) error) error {
 	return fn(&Tx{s})
 }
 
-// acquire 对 .lock 加排他 flock。用独立打开的文件描述符，同进程并发与跨进程并发同样互斥。
-func (s *Store) acquire() (func(), error) {
+// acquireContext 对 .lock 加排他 flock。用独立打开的文件描述符，同进程并发与跨进程并发同样互斥。
+func (s *Store) acquireContext(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, model.E(model.CodeLockFailed, "等待数据目录锁超时：%v", err)
+	}
 	// O_NOFOLLOW：.lock 若是符号链接则拒绝，避免锁被引到别处。
 	fd, err := syscall.Open(filepath.Join(s.dir, lockName),
 		syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
@@ -119,6 +128,9 @@ func (s *Store) acquire() (func(), error) {
 		return nil, model.E(model.CodeLockFailed, "无法打开数据目录锁：%v", err)
 	}
 	deadline := time.Now().Add(lockTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
 	for {
 		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -128,9 +140,9 @@ func (s *Store) acquire() (func(), error) {
 			syscall.Close(fd)
 			return nil, model.E(model.CodeLockFailed, "数据目录加锁失败：%v", err)
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			syscall.Close(fd)
-			return nil, model.E(model.CodeLockFailed, "数据目录正被其他进程占用，等待 %s 仍未获得锁", lockTimeout)
+			return nil, model.E(model.CodeLockFailed, "数据目录正被其他进程占用，等待锁超时")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

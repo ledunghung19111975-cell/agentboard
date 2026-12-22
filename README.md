@@ -6,7 +6,7 @@
 - **跨平台任务书**：一份标准化任务书贴给任意支持 MCP 的 Agent，进度汇到同一块看板。
 - **干净**：核心是单二进制、纯终端界面，没有 HTML / WebView / Electron；macOS 另有可选的原生 SwiftUI App（免 99 美元公证，见 [macos/README.md](macos/README.md)）；数据是本地 Markdown 文件，不联网、不写遥测。
 
-当前状态：核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
+当前状态：核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）+ 一键托管接入（`enable` / `status` / `disable`）与 Hook 感知闭环（开场摘要、验收/打回自动通知、聊天口令打回）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
 
 ## 闭环
 
@@ -31,6 +31,18 @@ go build -o agentboard ./cmd/agentboard
 ```
 
 产物是一个单文件可执行程序，放到 `PATH` 里任意位置即可。macOS 与 Linux 的系统能力调用都已实现，但只在 macOS 上实测过。
+
+### 升级更新
+
+已经克隆并安装过的用户，拉取最新代码后重编并同步一次接入配置即可（幂等，不覆盖手工配置，也不影响既有任务数据）：
+
+```sh
+git pull
+bash macos/build.sh --install-cli   # 仅用 CLI/TUI 时改用：go build -o ~/.local/bin/agentboard ./cmd/agentboard
+agentboard enable                   # 幂等刷新各客户端 MCP 与 Hook 配置；先看计划可加 --dry-run
+```
+
+更新后重启或新开 Agent 客户端会话即可生效（Codex 首次启用 Hook 需在会话内运行 `/hooks` 信任）。
 
 ## 五分钟上手
 
@@ -76,6 +88,10 @@ agentboard submit T-002 "做完了" "逐条核对过"   # 进行中 → 待验�
 | `ui` | 四列终端看板 |
 | `bar [--zone <分区>]` | 输出 SwiftBar 菜单栏插件文本；通常由插件脚本定时调用 |
 | `mcp --zone <分区>` 或 `mcp --auto-zone [--verbose]` | 启动 MCP 服务，两种模式必须且只能选一个；`--verbose` 把请求日志写到 stderr |
+| `enable [--dry-run] [--mcp-only] [--provider <claude,codex,agy,zcode>] [--bin <路径>]` | 一键托管接入：自动探测本机已装的 Claude Code / Codex / Antigravity / ZCode，非破坏性写入 agentboard MCP 与感知 Hook；未安装的平台自动跳过，不建目录 |
+| `disable [--dry-run] [--provider <…>]` | 精准撤回受管（`--managed-by agentboard`）的 MCP 与 Hook；手工配置、其他工具的 Hook 与通用设置文件一律不动 |
+| `status [--provider <…>] [--json]` | 一屏体检：CLI、配置、数据目录与各平台托管状态；`--json` 供脚本消费 |
+| `hook --provider <claude\|codex\|agy\|zcode> --managed-by agentboard` | Hook 感知入口，由 `enable` 写入的 Hook 配置自动调用，一般无需手动执行 |
 
 全局参数放在子命令之前：`--config <配置文件>`、`--data-dir <数据目录>`、`-v` 或 `--version`。子命令自己的参数可以写在任务编号等位置参数的前面或后面，`agentboard brief T-001 --copy` 与 `agentboard brief --copy T-001` 等价。退出码：`0` 成功，`1` 业务失败，`2` 用法错误。
 
@@ -166,6 +182,24 @@ open -a AgentBoard
 
 ## Agent 接入
 
+### 一键接入（推荐）
+
+多平台手工配 MCP 容易漏配，直接运行一次：
+
+```bash
+agentboard enable            # 自动探测本机已装客户端并托管写入；先看计划加 --dry-run
+agentboard status            # 一屏体检各平台接入状态
+agentboard disable           # 需要时精准撤回受管配置
+```
+
+- 自动探测 Claude Code / Codex / Antigravity / ZCode（支持 `$CLAUDE_CONFIG_DIR`、`$CODEX_HOME` 覆盖路径）；未安装的平台自动跳过，不替未装软件建目录。
+- **非破坏性编辑**：JSON 用局部路径改写，未触及的字段保持原始字节；Codex 的 `config.toml` 只追加/替换 `# BEGIN agentboard managed` 注释锚点块；检测到手工配置的同名 `agentboard` MCP 时保守跳过，绝不覆盖。
+- **绝不写入内置 Helper**：`.app/Contents/Helpers/` 内（含软链反查）或含 `app-api` 入口的二进制一律拒绝写进客户端配置。
+- **Hook 感知闭环**：接入后人在 App/终端验收或打回时，Agent 会话在下次发话（`UserPromptSubmit` / `PreInvocation`）自动收到通知；新会话开场（`SessionStart`）注入当前目录相关活跃卡摘要。在 Claude Code / Codex / ZCode 对话框里以 `打回：<原因>`（自动匹配当前目录唯一待验收卡）或 `打回 T-xxx：<原因>` 开头发送修改意见时，`UserPromptSubmit` Hook 会直接把该卡退回「进行中」并告知模型返工，免去二次打开看板填打回框（仅退回进行中，绝不自动结项）。Hook 进程 500ms 硬超时、零网络、无未读事件时零输出；分区外与禁区会话严格静默，绝不跨区泄密。Codex 首次启用需在会话里运行 `/hooks` 信任；ZCode 会在 `~/.zcode/cli/config.json` 中启用 `hooks.enabled: true` 并写入 `hooks.events`（保留用户显式设过的 `false`）。
+- 事件存于数据目录 `events.jsonl`（自动滚动裁剪），会话游标存于 `hook_cursors/`；两者都被 Mac App 的 FSEvent 白名单忽略，不触发多余刷新。
+
+### 手工配置
+
 Agent 通过本地 MCP 服务（stdio）读写任务。按你的 MCP 客户端支持的配置粒度选一种启动方式，把启动命令填进客户端的 MCP 配置即可（配置文件的位置与字段名以各客户端文档为准）：
 
 ```json
@@ -236,7 +270,7 @@ go test ./... -race
 
 测试全部使用合成数据和临时目录，不碰真实剪贴板、不弹应用、不联网，也不读写真实的数据目录。
 
-仓库里的自动化测试（10 个含测试的包、114 个顶层测试函数，默认构建与 `-tags appapi` 双 `-race` 通过；另有 `macos/Tests/run_tests.sh` 覆盖纯 Swift 逻辑与 `EngineClient` 进程生命周期）覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成以及 `app-api` 13 个操作与隔离边界。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
+仓库里的自动化测试（13 个含测试的包、186 个顶层测试函数，默认构建与 `-tags appapi` 双 `-race` 通过；另有 `macos/Tests/run_tests.sh` 覆盖纯 Swift 逻辑与 `EngineClient` 进程生命周期）覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成、`app-api` 13 个操作与隔离边界，以及一键接入（非破坏性 JSON/TOML 编辑、Helper 路径拦截、并发修改检测、干净卸载）与 Hook 感知（分区 fail-closed 静默、跨区不投递、路径前缀陷阱、游标防重投递、口令打回与损坏状态静默容错）。全部测试用临时目录与显式注入的主目录，不读写真实客户端配置。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
 
 下面几项是开发 M1 时在 macOS（Apple Silicon）上做的一次性人工验收，**脚本不在仓库里，记录不能从仓库复跑**：
 - 用临时脚本在伪终端里运行真实二进制，41 项检查通过：`accept` 的终端判定与编号确认、宽窄两种看板的渲染与按键、帮助、中文加空格路径的打回原因输入、验收与打回落盘。
@@ -253,6 +287,8 @@ go test ./... -race
 - 打开产物时的软链与分区校验和打开动作之间存在固有窗口（校验后文件被换成本地单机威胁模型可接受）。
 - 菜单栏依赖 SwiftBar；刷新是尽力而为，写盘永远不等刷新。
 - 菜单栏的 `--dialog` 与终端里输入任务编号是同一道人工确认闸门，不是沙箱。
+- Codex 首次启用新 Hook 需在会话里运行 `/hooks` 信任；ZCode 需确保 `~/.zcode/cli/config.json` 中 `hooks.enabled` 为 `true`（首次 `enable` 自动写入，不覆盖显式设过的 `false`）。
+- Hook 感知依赖各客户端对 `SessionStart` / `UserPromptSubmit` / `PreInvocation` 的 Hook 协议；客户端升级改协议时以实测为准。
 
 ## 目录
 
@@ -268,6 +304,9 @@ agentboard/
 │   ├── tui/               # 四列终端看板
 │   ├── bar/               # SwiftBar 菜单栏插件文本
 │   ├── appapi/            # 原生 Mac App 用的短命 JSON 协议层（13 个操作）
+│   ├── setup/             # enable/disable/status：4 平台探测与非破坏性配置托管
+│   ├── events/            # events.jsonl 事件信箱与会话游标
+│   ├── hook/              # Hook 感知入口：分区 fail-closed、摘要、通知投递与口令打回
 │   ├── native/            # 打开文件、定位、剪贴板、刷新 SwiftBar
 │   └── version/           # 版本号，命令行与 MCP 共用
 ├── macos/                 # 可选独立原生 Mac App（AppKit + SwiftUI，纯 CLT 构建）

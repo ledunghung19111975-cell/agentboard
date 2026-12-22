@@ -4,6 +4,7 @@ package board
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"agentboard/internal/config"
+	"agentboard/internal/events"
 	"agentboard/internal/model"
 	"agentboard/internal/native"
 	"agentboard/internal/store"
@@ -33,6 +35,8 @@ type Board struct {
 	now func() time.Time
 	// onMutate 在任一写操作成功落盘、锁已释放后触发；为 nil 表示不通知。
 	onMutate func()
+	// evt 是写盘锁内顺手追加的轻量事件信箱，供 Hook 按会话游标感知验收与打回。
+	evt *events.Log
 }
 
 // Open 打开数据目录。配置了 swiftbar_plugin 时，默认在每次写盘后刷新对应的菜单栏插件。
@@ -41,7 +45,7 @@ func Open(cfg *config.Config) (*Board, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &Board{cfg: cfg, st: st, now: time.Now}
+	b := &Board{cfg: cfg, st: st, now: time.Now, evt: events.OpenLog(cfg.DataDir)}
 	if cfg.SwiftBarPlugin != "" {
 		b.SetOnMutate(func() { native.RefreshSwiftBar(cfg.SwiftBarPlugin) })
 	}
@@ -431,11 +435,32 @@ func (b *Board) zoneFor(projectDir, want string) (*model.Zone, error) {
 	return zone, nil
 }
 
+// eventSpec 描述写盘成功后要追加到事件信箱的通知；零值不发事件。
+type eventSpec struct {
+	typ    string
+	reason string
+	// requirePlatform 为 true 时，任务没有登记平台就不发事件（对应「开工且指定了平台」）。
+	requirePlatform bool
+}
+
+// emitEvent 在数据目录写锁内、主任务落盘成功之后追加事件，返回事件 seq（失败返回 0）。
+// 事件信箱是旁路能力：任何写入失败都只降级，绝不影响已完成的任务状态变更。
+func (b *Board) emitEvent(spec *eventSpec, t *model.Task) int64 {
+	if b.evt == nil || spec == nil {
+		return 0
+	}
+	if spec.requirePlatform && t.Platform == "" {
+		return 0
+	}
+	seq, _ := b.evt.AppendSeq(b.now(), spec.typ, t.ID, t.Title, t.Zone, t.ProjectDir, t.Platform, spec.reason)
+	return seq
+}
+
 // Accept 人工验收通过，任务移入 archive/done/。
 func (b *Board) Accept(id, expectedSHA string) error {
 	_, err := b.archiveEntry(id, expectedSHA, store.DirArchiveDone, func(t *model.Task) error {
 		return model.ApplyAccept(t, b.now(), model.ActorHuman)
-	})
+	}, &eventSpec{typ: events.TypeAccepted})
 	return err
 }
 
@@ -443,7 +468,7 @@ func (b *Board) Accept(id, expectedSHA string) error {
 func (b *Board) Void(id, expectedSHA, reason string) error {
 	_, err := b.archiveEntry(id, expectedSHA, store.DirArchiveDone, func(t *model.Task) error {
 		return model.ApplyVoid(t, reason, b.now(), model.ActorHuman)
-	})
+	}, &eventSpec{typ: events.TypeVoided, reason: reason})
 	return err
 }
 
@@ -451,7 +476,7 @@ func (b *Board) Void(id, expectedSHA, reason string) error {
 func (b *Board) Pause(id, expectedSHA, reason, resumeWhen string) error {
 	_, err := b.archiveEntry(id, expectedSHA, store.DirArchivePaused, func(t *model.Task) error {
 		return model.ApplyPause(t, reason, resumeWhen, b.now(), model.ActorHuman)
-	})
+	}, &eventSpec{typ: events.TypePaused, reason: reason})
 	return err
 }
 
@@ -463,9 +488,9 @@ func (b *Board) Reject(id, expectedSHA, reason string) error {
 
 // RejectEntry 与 Reject 相同，并在同一个文件锁内返回落盘后的任务与最新指纹。
 func (b *Board) RejectEntry(id, expectedSHA, reason string) (Entry, error) {
-	return b.updateEntry(id, expectedSHA, func(t *model.Task) error {
+	return b.updateEntryEvent(id, expectedSHA, func(t *model.Task) error {
 		return model.ApplyReject(t, reason, b.now(), model.ActorHuman)
-	})
+	}, &eventSpec{typ: events.TypeRejected, reason: reason})
 }
 
 // ProgressInput 是人推进任务的入参，零值字段表示不修改。
@@ -484,9 +509,91 @@ func (b *Board) Start(id, expectedSHA string, in ProgressInput) (*model.Task, er
 	return &e.Task, nil
 }
 
+// HookRejectOutcome 描述单次持锁内完成聊天口令打回的结果。
+type HookRejectOutcome struct {
+	Entry    Entry
+	SelfSeq  int64
+	Message  string // 给模型的回复文案（含成功确认、未命中、多卡歧义等）
+	Rejected bool
+}
+
+// RejectForHook 在单次带 ctx 截止时间的目录锁事务内完成「定位待验收卡 → 分区校验 → ApplyReject → Save → 写事件」，
+// 避免双次加锁 TOCTOU 与 5s 默认锁超时击穿 Hook 的 500ms 硬预算。
+func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explicitID, reason string) HookRejectOutcome {
+	var out HookRejectOutcome
+	err := b.st.WithLockContext(ctx, func(tx *store.Tx) error {
+		var t *model.Task
+		var sha string
+		if explicitID != "" {
+			id, err := store.CanonicalID(explicitID)
+			if err != nil {
+				out.Message = "[AgentBoard] 未在当前分区找到可打回的任务 " + explicitID + "（仅支持打回当前分区的「待验收」任务）。"
+				return nil
+			}
+			got, gsha, err := tx.Get(id)
+			if err != nil || got.Zone != zoneName {
+				out.Message = "[AgentBoard] 未在当前分区找到可打回的任务 " + id + "（仅支持打回当前分区的「待验收」任务）。"
+				return nil
+			}
+			if got.Status != model.StatusReview {
+				out.Message = "[AgentBoard] 任务 " + got.ID + " 当前状态为「" + string(got.Status) + "」，不是「待验收」，未执行打回。"
+				return nil
+			}
+			t, sha = got, gsha
+		} else {
+			entries, _, err := tx.List()
+			if err != nil {
+				return err
+			}
+			var related []store.Entry
+			for _, e := range entries {
+				if e.Task.Zone == zoneName && e.Task.Status == model.StatusReview && events.Related(e.Task.ProjectDir, resolvedDir) {
+					related = append(related, e)
+				}
+			}
+			switch len(related) {
+			case 0:
+				out.Message = "[AgentBoard] 当前目录没有「待验收」任务，未执行打回。"
+				return nil
+			case 1:
+				cp := related[0].Task
+				t, sha = &cp, related[0].SHA256
+			default:
+				ids := make([]string, 0, len(related))
+				for _, e := range related {
+					ids = append(ids, e.Task.ID)
+				}
+				out.Message = "[AgentBoard] 当前目录有多个「待验收」任务（" + strings.Join(ids, "、") + "），请用「打回 T-xxx：原因」指定编号。"
+				return nil
+			}
+		}
+		if err := model.ApplyReject(t, reason, b.now(), model.ActorHuman); err != nil {
+			return err
+		}
+		newSHA, err := tx.Save(t, sha)
+		if err != nil {
+			return err
+		}
+		out.SelfSeq = b.emitEvent(&eventSpec{typ: events.TypeRejected, reason: reason}, t)
+		out.Entry = Entry{Task: *t, SHA256: newSHA}
+		out.Rejected = true
+		out.Message = "[AgentBoard] 已按用户口令自动打回 " + t.ID + "「" + t.Title + "」（原因：" + reason + "），任务已退回「进行中」并交还 Agent，请结合上述修改意见返工并在完成后重新 task_submit_review。"
+		return nil
+	})
+	if err != nil {
+		return HookRejectOutcome{}
+	}
+	return out
+}
+
 // StartEntry 与 Start 相同，并在同一个文件锁内返回落盘后的任务与最新指纹。
+// 只有显式指定了平台才发 started 事件：人给自己开工不产生 Agent 感知的派分通知。
 func (b *Board) StartEntry(id, expectedSHA string, in ProgressInput) (Entry, error) {
-	return b.updateEntry(id, expectedSHA, func(t *model.Task) error {
+	var spec *eventSpec
+	if strings.TrimSpace(in.Platform) != "" {
+		spec = &eventSpec{typ: events.TypeStarted, requirePlatform: true}
+	}
+	return b.updateEntryEvent(id, expectedSHA, func(t *model.Task) error {
 		if t.Status != model.StatusTodo {
 			return model.E(model.CodeInvalidTransition, "任务 %s 的状态是「%s」，只有「待开始」的任务可以开工", t.ID, t.Status)
 		}
@@ -494,7 +601,7 @@ func (b *Board) StartEntry(id, expectedSHA string, in ProgressInput) (Entry, err
 			Platform: in.Platform, NextStep: in.NextStep,
 			Actor: model.ActorHuman, Now: b.now(),
 		})
-	})
+	}, spec)
 }
 
 // Submit 人把进行中的任务提交为待验收；已是待验收时幂等追加。产物路径先按任务所在分区校验。
@@ -588,6 +695,7 @@ func (b *Board) ResumeEntry(id, expectedSHA string) (Entry, error) {
 		if err := tx.Move(id, sha, store.DirArchivePaused, store.DirTasks, data); err != nil {
 			return err
 		}
+		b.emitEvent(&eventSpec{typ: events.TypeResumed}, t)
 		out = Entry{Task: *t, SHA256: store.SHA256Hex(data)}
 		return nil
 	}); err != nil {
@@ -650,7 +758,8 @@ func (b *Board) EditEntry(id, expectedSHA string, in model.EditInput) (Entry, er
 }
 
 // archiveEntry 在锁内校验指纹、应用规则，再把更新后的任务移入 toDir，并返回落盘后的任务与归档指纹。
-func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Task) error) (Entry, error) {
+// ev 非空时在移动成功后于锁内追加事件。
+func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Task) error, ev *eventSpec) (Entry, error) {
 	id, err := store.CanonicalID(id)
 	if err != nil {
 		return Entry{}, err
@@ -674,6 +783,7 @@ func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Ta
 		if err := tx.Move(id, sha, store.DirTasks, toDir, data); err != nil {
 			return err
 		}
+		b.emitEvent(ev, t)
 		out = Entry{Task: *t, SHA256: store.SHA256Hex(data)}
 		return nil
 	}); err != nil {
@@ -685,6 +795,11 @@ func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Ta
 
 // updateEntry 在锁内校验指纹、应用规则，再原地写回活跃任务，并返回落盘后的任务与最新指纹。
 func (b *Board) updateEntry(id, expectedSHA string, apply func(*model.Task) error) (Entry, error) {
+	return b.updateEntryEvent(id, expectedSHA, apply, nil)
+}
+
+// updateEntryEvent 与 updateEntry 相同，另在写盘成功后于锁内追加 ev 描述的事件。
+func (b *Board) updateEntryEvent(id, expectedSHA string, apply func(*model.Task) error, ev *eventSpec) (Entry, error) {
 	id, err := store.CanonicalID(id)
 	if err != nil {
 		return Entry{}, err
@@ -705,6 +820,7 @@ func (b *Board) updateEntry(id, expectedSHA string, apply func(*model.Task) erro
 		if err != nil {
 			return err
 		}
+		b.emitEvent(ev, t)
 		out = Entry{Task: *t, SHA256: newSHA}
 		return nil
 	}); err != nil {

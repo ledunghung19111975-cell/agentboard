@@ -36,6 +36,11 @@ const usage = `agentboard <命令> [参数]
   ui       四列终端看板
   bar      输出 SwiftBar 菜单栏插件文本：[--zone <分区>]
   mcp      启动 MCP 服务：--zone <分区> 或 --auto-zone
+  enable   一键托管接入：自动探测 Claude Code / Codex / Antigravity / ZCode，
+           写入 MCP 与感知 Hook（--dry-run 只看计划；--mcp-only 只接 MCP；--provider 过滤；--bin 指定 CLI）
+  disable  精准撤回受管的 MCP 与 Hook：[--dry-run] [--provider ...]，手工配置与其他工具的 Hook 不受影响
+  status   一屏体检客户端接入状态：[--provider ...] [--json]
+  hook     Hook 感知入口（由 enable 写入的 Hook 配置自动调用，一般无需手动执行）
   version  显示版本
 
 全局参数放在命令之前：--config <配置文件> --data-dir <数据目录>
@@ -43,21 +48,25 @@ const usage = `agentboard <命令> [参数]
 `
 
 var commands = map[string]func(*cli, globalOpts, []string) error{
-	"new":    cmdNew,
-	"ls":     cmdLS,
-	"show":   cmdShow,
-	"brief":  cmdBrief,
-	"open":   cmdOpen,
-	"start":  cmdStart,
-	"submit": cmdSubmit,
-	"accept": cmdAccept,
-	"bar":    cmdBar,
-	"reject": cmdReject,
-	"pause":  cmdPause,
-	"resume": cmdResume,
-	"void":   cmdVoid,
-	"mcp":    cmdMCP,
-	"ui":     cmdUI,
+	"new":     cmdNew,
+	"ls":      cmdLS,
+	"show":    cmdShow,
+	"brief":   cmdBrief,
+	"open":    cmdOpen,
+	"start":   cmdStart,
+	"submit":  cmdSubmit,
+	"accept":  cmdAccept,
+	"bar":     cmdBar,
+	"reject":  cmdReject,
+	"pause":   cmdPause,
+	"resume":  cmdResume,
+	"void":    cmdVoid,
+	"mcp":     cmdMCP,
+	"ui":      cmdUI,
+	"enable":  cmdEnable,
+	"disable": cmdDisable,
+	"status":  cmdStatus,
+	"hook":    cmdHook,
 }
 
 // 系统能力经变量调用，测试换成只记录不执行的实现，免得单元测试真的弹出应用或改写剪贴板。
@@ -71,7 +80,7 @@ var (
 type cli struct {
 	out   io.Writer
 	errW  io.Writer
-	in    *os.File
+	in    io.Reader
 	isTTY func() bool
 }
 
@@ -90,7 +99,11 @@ func main() {
 // run 解析并执行命令，返回进程退出码：0 成功，1 业务失败，2 用法错误。
 func run(argv []string, c *cli) int {
 	if c.isTTY == nil {
-		c.isTTY = func() bool { return term.IsTerminal(c.in.Fd()) }
+		if f, ok := c.in.(*os.File); ok {
+			c.isTTY = func() bool { return term.IsTerminal(f.Fd()) }
+		} else {
+			c.isTTY = func() bool { return false }
+		}
 	}
 	g, args, err := parseGlobal(argv)
 	if errors.Is(err, flag.ErrHelp) {

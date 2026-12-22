@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"agentboard/internal/board"
@@ -138,7 +137,7 @@ func cmdAccept(c *cli, g globalOpts, args []string) error {
 }
 
 // readLine 读一行输入；没有换行的结尾片段也算一行。
-func readLine(f *os.File) (string, error) {
+func readLine(f io.Reader) (string, error) {
 	line, err := bufio.NewReader(f).ReadString('\n')
 	if err != nil && line == "" {
 		if errors.Is(err, io.EOF) {
