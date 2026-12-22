@@ -1,0 +1,30 @@
+# AgentBoard 配置样例。复制到 ~/.config/agentboard/config.toml 后按需修改；没有这个文件时
+# 用默认值：数据目录 ~/.local/share/agentboard，只有一个分区 personal，覆盖整个用户主目录。
+#
+# 配置项只有字符串和字符串数组两种，数表只有 [[zones]]。
+# 写成别的类型或语法（整数、布尔、单层 [表]、多级表头等）都会报错，不会被悄悄读错。
+
+# 数据目录，默认 ~/.local/share/agentboard。存放重要任务时，建议指向你自己会备份或纳入 Git 的目录。
+data_dir = "~/.local/share/agentboard"
+
+# 可选：写盘后自动刷新的 SwiftBar 插件名（如 agentboard 或 agentboard.1h.sh）。
+# 只允许字母、数字、点、下划线、连字符；留空或删掉整行即关闭。
+# swiftbar_plugin = "agentboard.1h.sh"
+
+# 分区。Agent 经 MCP 只能读写它所在分区的任务，登记的产物也必须落在 allow_roots 之内、deny_roots 之外。
+# - 每个分区至少写一个 allow_roots，目录必须真实存在，写错会在启动时直接报错。
+# - 分区之间不要用重叠的 allow_roots；某个路径同时命中多个分区时，调用会被拒绝。
+# - deny_roots 是分区内的禁区，优先于 allow_roots，适合放密钥目录、客户数据等。
+[[zones]]
+name = "personal"
+allow_roots = [
+  "~/Projects/personal", # ~ 会展开为用户主目录
+]
+deny_roots = [
+  "~/Projects/personal/.secrets",
+]
+
+[[zones]]
+name = "work"
+allow_roots = ["~/Projects/work"]
+deny_roots = []

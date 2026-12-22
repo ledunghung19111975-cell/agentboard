@@ -1,0 +1,58 @@
+# AgentBoard 原生 Mac App（可选）
+
+面向 macOS 14.2+ 的独立原生客户端（AppKit + SwiftUI），**零 HTML / 零 WebView / 零 Electron / 免 99 美元 Apple 公证费**。底层 100% 复用同仓 Go `agentboard` 引擎，数据目录与终端版完全互通。
+
+- **顶部菜单栏 Popover**：SF Symbol + 5 态彩色计数角标（含红色 `看板异常` 自救条），一键打开产物、复制任务书、内联验收/打回（默认勾选「打回后自动复制返工任务书」）、`+ 新建`、`打开看板`；底栏 `···` 菜单含复制 MCP 配置、开机自动启动开关与退出。
+- **独立四列看板主窗口**：`待开始 / 进行中 / 待验收 / 已暂停` 四列泳道、分区/责任方筛选与关键词搜索；右侧详情 Inspector 支持清单、产物打开/访达定位/QuickLook 快速预览、完整验收与打回记录及全状态人类操作（开工、提交、验收、打回、暂停、恢复、作废）。
+- **卡片右键菜单**：按当前状态严格对齐状态机（已暂停只露「恢复到进行中」），常用动作一键选中卡片并直接展开对应内联表单。
+- **基础字段轻量编辑**：活跃任务的标题、目标、下一步与验收清单文本可在详情页内联编辑（CAS 指纹校验防覆写；已勾选条款只能继承、绝不能人工改勾，新增条款一律未勾——人定条款、Agent 勾进度、人把验收关）。
+- **历史归档只读视图**：顶栏时钟按钮或 `⌘⇧A` 打开「历史归档」面板（`860×580` Sheet），支持全部/已通过/已作废筛选、关键词搜索、键盘上下选择；右侧只读详情可打开 / 访达定位 / QuickLook 预览历史产物。`archive/done/` 只读不可变，无任何编辑或反归档入口。
+- **产物安全预览**：QuickLook 前必须先过 Go 引擎 `resolve_artifact` 七步校验 + 本地可执行/脚本/安装包风险检查，命中风险一律不预览不打开，降级为访达定位。
+- **开机自启**：基于 `SMAppService.mainApp` 的登录项开关（主窗口与 Popover 的 `···` 菜单）；注册后需在「系统设置 → 通用 → 登录项」批准。注意 ad-hoc 签名每次重编 CDHash 都会变，可能使已注册登录项失效——长期使用请按上文配置 `AGENTBOARD_SIGN_IDENTITY` 自签证书。
+- **实时自动刷新**：原生 `FSEventStream`（白名单仅监听 `tasks/T-*.md`、`archive/*/T-*.md` 与 `config.toml`，忽略 `.lock` 与 `.tmp`）+ 30 秒兜底。
+- **构建隔离**：`AgentBoard.app/Contents/Helpers/agentboard` 单独使用 `-tags appapi` 编译；公共 CLI/MCP（`~/.local/bin/agentboard`）默认不编入 `app-api`，保持非 TTY 验收闸门完整。
+
+## 环境要求
+
+- macOS 14.2 或更高版本（Apple Silicon 与 Intel 均动态适配 `uname -m`）
+- Go 1.24+
+- Xcode Command Line Tools（**无需安装 Xcode.app**）
+
+> 注：本机无 Xcode 时缺失 `SwiftUIMacros`，源码全部禁用 `@State` 与 `@Observable`，状态统一由 `@MainActor ObservableObject` + `@Published` 管理。
+
+## 构建、测试与安装
+
+在仓库根目录执行：
+
+```sh
+# 1. 运行纯 CLT 无 XCTest 逻辑测试
+bash macos/Tests/run_tests.sh
+
+# 2. 构建并安装到 ~/Applications/AgentBoard.app（默认 ad-hoc 签名；若 ~/.local/bin/agentboard 已存在会同步重编无 app-api 的公共 CLI）
+bash macos/build.sh
+
+# 首次安装或强制重装公共无 app-api 的 ~/.local/bin/agentboard（供 MCP 客户端调用）
+bash macos/build.sh --install-cli
+```
+
+### 跨重编保留文件夹授权（可选，免 99 美元）
+
+ad-hoc 签名每次重编指纹都会变化；如需固定签名身份，可在「钥匙串访问」创建本机代码签名证书并设为「始终信任」，然后执行：
+
+```sh
+AGENTBOARD_SIGN_IDENTITY="你的证书名" bash macos/build.sh
+```
+
+脚本会取证书 SHA-1 哈希由内向外先签 Helper 再签 `.app`，并逐层执行 `codesign --verify --strict`。证书缺失或未信任时直接报错退出，不会悄悄降级。
+
+## 与 SwiftBar 插件切换
+
+若此前使用过 SwiftBar 的 `agentboard` 插件，安装脚本会在末尾打印两步只读下线提示（不会擅自修改你的配置）：
+
+1. 注释掉 `${XDG_CONFIG_HOME:-$HOME/.config}/agentboard/config.toml` 中的 `swiftbar_plugin`；
+2. 执行 `open -g "swiftbar://disableplugin?name=<插件名>"` 停用旧顶栏插件，避免顶栏出现双角标。
+
+## 卸载
+
+1. 退出 `AgentBoard.app`；
+2. 删除 `~/Applications/AgentBoard.app`（任务数据仍在 `~/.local/share/agentboard/`，不会被删除）。

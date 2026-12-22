@@ -1,0 +1,9 @@
+# Build artifacts
+macos/build/
+macos/Tests/*.dSYM/
+/agentboard
+/agentboard-helper
+
+# OS metadata
+.DS_Store
+*.tmp

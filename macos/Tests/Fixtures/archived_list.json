@@ -1,0 +1,89 @@
+{
+  "ok": true,
+  "data": {
+    "tasks": [
+      {
+        "id": "T-002",
+        "title": "误建卡 演练",
+        "zone": "personal",
+        "project_dir": "/opt/example/proj/项目 目录",
+        "status": "已完成",
+        "owner": "用户",
+        "platform": "",
+        "next": "",
+        "created": "2026-12-21",
+        "updated": "2026-12-21",
+        "artifacts": [],
+        "voided": true,
+        "paused_reason": "",
+        "resume_when": "",
+        "goal": "",
+        "checklist": [
+          {
+            "checked": false,
+            "text": "条款一"
+          },
+          {
+            "checked": false,
+            "text": "条款二"
+          }
+        ],
+        "checklist_extra": [],
+        "review_log": [
+          "- 2026-12-21 18:34 [用户 作废] 误建"
+        ],
+        "extra_sections": [],
+        "preamble": "",
+        "sha256": "3485c0dfd440ae1169b8f5b83951e8d40c4668f7cbc274ebb3ab061924dbba68",
+        "brief": "【任务书】T-002 误建卡 演练\n项目目录：/opt/example/proj/项目 目录\n分区：personal\n\n目标与范围\n（未填写）\n\n验收清单\n1. [ ] 条款一\n2. [ ] 条款二\n\n执行约定（通过 agentboard MCP 回写，不要自行结项）\n1. 开工：先调用 task_list 确认上面的任务编号，再用 task_upsert 传入 task_id、cwd 和 platform 登记开工。\n2. 过程：用 task_upsert 的 check_items（序号或条款原文）勾选清单，add_artifacts 登记产物，next_step 写下一步。\n3. 完成：调用 task_submit_review 提交 summary、artifacts、verification（已跑的检查与未覆盖项），任务转为「待验收」。\n4. 「待验收」由人工验收，被打回就按打回原因继续；不要试图修改待验收的任务。\n",
+        "progress_done": 0,
+        "progress_total": 2,
+        "latest_review_note": "- 2026-12-21 18:34 [用户 作废] 误建"
+      },
+      {
+        "id": "T-001",
+        "title": "历史验收 迁移",
+        "zone": "personal",
+        "project_dir": "/opt/example/proj/项目 目录",
+        "status": "已完成",
+        "owner": "用户",
+        "platform": "Codex",
+        "next": "验收：迁移完成",
+        "created": "2026-12-21",
+        "updated": "2026-12-21",
+        "artifacts": [
+          "回归 报告.md"
+        ],
+        "voided": false,
+        "paused_reason": "",
+        "resume_when": "",
+        "goal": "完成迁移并验收",
+        "checklist": [
+          {
+            "checked": false,
+            "text": "输出回归报告"
+          },
+          {
+            "checked": false,
+            "text": "核对清单"
+          }
+        ],
+        "checklist_extra": [],
+        "review_log": [
+          "- 2026-12-21 18:34 [Codex 开工]",
+          "- 2026-12-21 18:34 [Codex 提交待验收] 迁移完成；验证：双 -race 全绿",
+          "- 2026-12-21 18:34 [用户 验收通过]"
+        ],
+        "extra_sections": [],
+        "preamble": "",
+        "sha256": "c43cf72b48bfd290c62264f5fbd1dbade98998539a1319ac6f5146a61072b909",
+        "brief": "【任务书】T-001 历史验收 迁移\n项目目录：/opt/example/proj/项目 目录\n分区：personal\n下一步：验收：迁移完成\n\n目标与范围\n完成迁移并验收\n\n验收清单\n1. [ ] 输出回归报告\n2. [ ] 核对清单\n\n执行约定（通过 agentboard MCP 回写，不要自行结项）\n1. 开工：先调用 task_list 确认上面的任务编号，再用 task_upsert 传入 task_id、cwd 和 platform 登记开工。\n2. 过程：用 task_upsert 的 check_items（序号或条款原文）勾选清单，add_artifacts 登记产物，next_step 写下一步。\n3. 完成：调用 task_submit_review 提交 summary、artifacts、verification（已跑的检查与未覆盖项），任务转为「待验收」。\n4. 「待验收」由人工验收，被打回就按打回原因继续；不要试图修改待验收的任务。\n",
+        "progress_done": 0,
+        "progress_total": 2,
+        "latest_review_note": "- 2026-12-21 18:34 [用户 验收通过]"
+      }
+    ],
+    "total": 2,
+    "warnings": []
+  }
+}

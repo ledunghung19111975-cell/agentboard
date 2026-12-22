@@ -1,0 +1,114 @@
+{
+  "ok": true,
+  "data": {
+    "version": "0.1.0",
+    "data_dir": "/opt/example/data",
+    "config_path": "/opt/example/config.toml",
+    "config_exists": true,
+    "zones": [
+      {
+        "name": "personal",
+        "allow_roots": [
+          "/opt/example/demo"
+        ],
+        "deny_roots": []
+      }
+    ],
+    "tasks": [
+      {
+        "id": "T-001",
+        "title": "补齐回归评测",
+        "zone": "personal",
+        "project_dir": "/opt/example/demo",
+        "status": "待验收",
+        "owner": "用户",
+        "platform": "Codex",
+        "next": "验收：做完了",
+        "created": "2026-12-21",
+        "updated": "2026-12-21",
+        "artifacts": [
+          "报告 最终.md"
+        ],
+        "voided": false,
+        "paused_reason": "",
+        "resume_when": "",
+        "goal": "目标正文",
+        "checklist": [
+          {
+            "checked": false,
+            "text": "甲条款"
+          },
+          {
+            "checked": false,
+            "text": "乙条款"
+          }
+        ],
+        "checklist_extra": [],
+        "review_log": [
+          "- 2026-12-21 03:06 [Codex 开工]",
+          "- 2026-12-21 03:06 [Codex 提交待验收] 做完了；验证：已核对"
+        ],
+        "extra_sections": [
+          {
+            "title": "补充说明",
+            "body": [
+              "保留原文段落"
+            ]
+          }
+        ],
+        "preamble": "",
+        "sha256": "0db7caa0e344b4a6b6142cf6e5dffae451ce3aac9040c4ca6fb90dd8d96bc4ce",
+        "brief": "【任务书】T-001 补齐回归评测\n项目目录：/opt/example/demo\n分区：personal\n下一步：验收：做完了\n\n目标与范围\n目标正文\n\n验收清单\n1. [ ] 甲条款\n2. [ ] 乙条款\n\n执行约定（通过 agentboard MCP 回写，不要自行结项）\n1. 开工：先调用 task_list 确认上面的任务编号，再用 task_upsert 传入 task_id、cwd 和 platform 登记开工。\n2. 过程：用 task_upsert 的 check_items（序号或条款原文）勾选清单，add_artifacts 登记产物，next_step 写下一步。\n3. 完成：调用 task_submit_review 提交 summary、artifacts、verification（已跑的检查与未覆盖项），任务转为「待验收」。\n4. 「待验收」由人工验收，被打回就按打回原因继续；不要试图修改待验收的任务。\n",
+        "progress_done": 0,
+        "progress_total": 2,
+        "latest_review_note": "- 2026-12-21 03:06 [Codex 提交待验收] 做完了；验证：已核对"
+      },
+      {
+        "id": "T-002",
+        "title": "暂停的任务",
+        "zone": "personal",
+        "project_dir": "/opt/example/demo",
+        "status": "已暂停",
+        "owner": "用户",
+        "platform": "",
+        "next": "",
+        "created": "2026-12-21",
+        "updated": "2026-12-21",
+        "artifacts": [],
+        "voided": false,
+        "paused_reason": "等数据",
+        "resume_when": "下周",
+        "goal": "",
+        "checklist": [
+          {
+            "checked": false,
+            "text": "甲"
+          },
+          {
+            "checked": false,
+            "text": "乙"
+          }
+        ],
+        "checklist_extra": [],
+        "review_log": [
+          "- 2026-12-21 03:06 [用户 暂停] 原因：等数据；恢复条件：下周"
+        ],
+        "extra_sections": [
+          {
+            "title": "补充说明",
+            "body": [
+              "保留原文段落"
+            ]
+          }
+        ],
+        "preamble": "",
+        "sha256": "91541cd80d9e1d6549fd2fa6c662ae6339b0ca5e71818e495ff2c0b175fffa60",
+        "brief": "【任务书】T-002 暂停的任务\n项目目录：/opt/example/demo\n分区：personal\n\n目标与范围\n（未填写）\n\n验收清单\n1. [ ] 甲\n2. [ ] 乙\n\n执行约定（通过 agentboard MCP 回写，不要自行结项）\n1. 开工：先调用 task_list 确认上面的任务编号，再用 task_upsert 传入 task_id、cwd 和 platform 登记开工。\n2. 过程：用 task_upsert 的 check_items（序号或条款原文）勾选清单，add_artifacts 登记产物，next_step 写下一步。\n3. 完成：调用 task_submit_review 提交 summary、artifacts、verification（已跑的检查与未覆盖项），任务转为「待验收」。\n4. 「待验收」由人工验收，被打回就按打回原因继续；不要试图修改待验收的任务。\n",
+        "progress_done": 0,
+        "progress_total": 2,
+        "latest_review_note": "- 2026-12-21 03:06 [用户 暂停] 原因：等数据；恢复条件：下周"
+      }
+    ],
+    "warnings": []
+  }
+}

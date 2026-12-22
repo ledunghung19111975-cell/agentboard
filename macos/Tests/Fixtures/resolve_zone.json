@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "data": {
+    "zone": "personal",
+    "resolved_dir": "/opt/example/demo"
+  }
+}
