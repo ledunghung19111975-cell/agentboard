@@ -307,6 +307,10 @@ func TestMCPProtocol(t *testing.T) {
 		!strings.Contains(instr, "锁定在分区 personal") || !strings.Contains(instr, "task_list 可以不传 cwd") {
 		t.Errorf("固定分区应给出本模式的调用指引：%q", instr)
 	}
+	if instr := init["instructions"].(string); !strings.Contains(instr, "原 task_id") ||
+		!strings.Contains(instr, "返工") || strings.Contains(instr, "不要再修改它") {
+		t.Errorf("初始化应说明待验收返工走原卡：%q", instr)
+	}
 	autoH := start(t, newFixture(t), auto(), nil, false)
 	if instr, _ := autoH.initialize("2025-06-18")["instructions"].(string); !strings.Contains(instr, "每次调用都必须传 cwd") ||
 		strings.Contains(instr, "可以不传 cwd") {
@@ -324,6 +328,20 @@ func TestMCPProtocol(t *testing.T) {
 		schema := tool["inputSchema"].(map[string]any)
 		if schema["type"] != "object" || len(tool["description"].(string)) < 20 {
 			t.Errorf("%s 的 schema 或描述不完整：%v", tool["name"], schema)
+		}
+		desc := tool["description"].(string)
+		switch tool["name"] {
+		case "task_upsert":
+			force := schema["properties"].(map[string]any)["force_new"].(map[string]any)["description"].(string)
+			for _, text := range []string{desc, force} {
+				if !strings.Contains(text, "独立") || !strings.Contains(text, "返工") || !strings.Contains(text, "待验收") {
+					t.Errorf("建卡和 force_new 应限制返工另开卡：%q", text)
+				}
+			}
+		case "task_submit_review":
+			if !strings.Contains(desc, "原 task_id") || !strings.Contains(desc, "摘要") {
+				t.Errorf("应指引原卡补交并刷新摘要：%q", desc)
+			}
 		}
 		for _, humanOnly := range []string{"accept", "reject", "pause", "resume", "void"} {
 			if strings.Contains(tool["name"].(string), humanOnly) {
@@ -510,9 +528,14 @@ func TestMCPFixedZone(t *testing.T) {
 		if r.data["action"] != "submitted" || r.data["status"] != "待验收" {
 			t.Errorf("提交回执错误：%v", r.data)
 		}
-		wantRejected(t, h.call("task_upsert", map[string]any{
+		r = h.call("task_upsert", map[string]any{
 			"task_id": personal.ID, "cwd": fx.personal, "check_items": []any{3},
-		}), model.CodeAlreadyPendingReview)
+		})
+		wantRejected(t, r, model.CodeAlreadyPendingReview)
+		if hint, _ := r.data["hint"].(string); !strings.Contains(hint, "不要用 force_new") ||
+			!strings.Contains(hint, "原 task_id") || !strings.Contains(hint, "task_submit_review") {
+			t.Errorf("应引导在原卡上补交：%q", hint)
+		}
 		got, _, err := h.board.Get(personal.ID)
 		if err != nil || got.Owner != model.OwnerUser || len(got.Checklist) != 3 || got.Checklist[2].Checked {
 			t.Errorf("被拒的勾选不应生效：%+v %v", got.Checklist, err)
@@ -521,8 +544,8 @@ func TestMCPFixedZone(t *testing.T) {
 			"task_id": personal.ID, "platform": "ZCode", "cwd": fx.personal, "summary": "补了压测", "verification": "通过",
 		})
 		wantOK(t, r)
-		if r.data["action"] != "appended" {
-			t.Errorf("重复提交应 appended：%v", r.data)
+		if r.data["action"] != "appended" || r.data["next"] != "验收：补了压测" {
+			t.Errorf("重复提交应 appended 并更新摘要：%v", r.data)
 		}
 	})
 	t.Run("参数类型错误", func(t *testing.T) {
@@ -744,7 +767,21 @@ func TestMCPUpsertForceNew(t *testing.T) {
 		t.Fatalf("force_new 不能绕过 needs_review/cross_session：%v", rSkip.data)
 	}
 
-	// force_new=true + needs_review=true 同目录正常建出 T-002
+	wantOK(t, h.call("task_submit_review", map[string]any{
+		"cwd": fx.personal, "task_id": r1.data["task_id"], "summary": "初稿", "verification": "已检查",
+	}))
+	dup := h.call("task_upsert", map[string]any{
+		"cwd": fx.personal, "platform": "ZCode", "title": "T-001 返工：修正摘要",
+		"checklist": []string{"a", "b"}, "needs_review": true, "force_new": true,
+	})
+	wantOK(t, dup)
+	cands, _ = dup.data["candidates"].([]any)
+	if dup.data["action"] != board.ActionSkipped || len(cands) != 1 || cands[0].(map[string]any)["task_id"] != "T-001" ||
+		!strings.Contains(dup.data["hint"].(string), "task_submit_review") {
+		t.Fatalf("force_new 不得绕过待验收返工保护：%v", dup.data)
+	}
+
+	// force_new=true + needs_review=true 同目录独立任务正常建出 T-002
 	r3 := h.call("task_upsert", map[string]any{
 		"cwd": fx.personal, "platform": "ZCode", "title": "任务二", "checklist": []string{"条款A", "条款B"}, "needs_review": true, "force_new": true,
 	})

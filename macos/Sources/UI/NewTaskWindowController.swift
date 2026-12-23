@@ -25,6 +25,7 @@ final class NewTaskDraft: ObservableObject {
     @Published var title: String = ""
     @Published var projectDir: String = ""
     @Published var zoneStatus = ZoneStatus()
+    @Published var mainId = ""
     @Published var checklist: [String] = ["", ""]
     @Published var autoCopyBrief: Bool = true
     @Published var goal: String = ""
@@ -43,6 +44,7 @@ final class NewTaskDraft: ObservableObject {
         resolveTask = nil
         resolveSeq += 1
         title = ""
+        mainId = ""
         projectDir = ""
         zoneStatus = ZoneStatus()
         checklist = ["", ""]
@@ -81,10 +83,9 @@ final class NewTaskDraft: ObservableObject {
 
     func handleProjectDirChange(store: BoardStore) {
         let dir = projectDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let imm = lastImmediateDir, imm == dir {
-            lastImmediateDir = nil
-            return
-        }
+        let immediate = lastImmediateDir
+        lastImmediateDir = nil
+        if immediate == dir { return }
         resolveZone(store: store, immediate: false)
     }
 
@@ -146,31 +147,23 @@ struct NewTaskView: View {
                             .font(.system(size: 14))
                     }
 
-                    // 项目目录 + 实时分区徽章。
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("项目目录")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(Theme.textSecondary)
-                        HStack(spacing: 8) {
-                            TextField("选择或粘贴项目目录（必填）", text: $draft.projectDir)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 12))
-                                .onChange(of: draft.projectDir) { _, _ in
-                                    draft.handleProjectDirChange(store: store)
-                                }
-                            Button {
-                                chooseDirectory()
-                            } label: {
-                                Text("选择目录…")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.cardBg))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.strongBorder, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
+                    ProjectDirectoryFields(store: store, draft: draft)
+                    Picker("挂载长期主线", selection: $draft.mainId) {
+                        Text("独立卡").tag("")
+                        ForEach(store.availableMains(in: draft.zoneStatus.zone)) { main in
+                            Text("\(main.id) · \(main.title)").tag(main.id)
                         }
-                        zoneBadge
+                        if !draft.mainId.isEmpty && !store.availableMains(in: draft.zoneStatus.zone).contains(where: { $0.id == draft.mainId }) {
+                            Text("\(draft.mainId) · 等待分区匹配").tag(draft.mainId)
+                        }
+                    }
+                    .font(.callout)
+                    .onChange(of: draft.zoneStatus) { _, status in
+                        guard status.canCreate, !draft.mainId.isEmpty else { return }
+                        if !store.availableMains(in: status.zone).contains(where: { $0.id == draft.mainId }) {
+                            draft.mainId = ""
+                            draft.errorText = "原主线不属于该分区或已完结，请重新选择。"
+                        }
                     }
 
                     // 验收清单：单张卡片包住 2~5 行。
@@ -271,39 +264,6 @@ struct NewTaskView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
     }
 
-    /// 胶囊式 3 态分区徽章：绿底命中 / 红底拒绝 / 灰底未选择或检查中。
-    @ViewBuilder
-    private var zoneBadge: some View {
-        switch draft.zoneStatus.kind {
-        case .idle:
-            capsuleBadge(text: "未选择目录", systemImage: "folder.badge.questionmark", tint: Theme.textSecondary,
-                         background: Theme.subtleBg)
-        case .checking:
-            capsuleBadge(text: draft.zoneStatus.message, systemImage: "hourglass", tint: Theme.textSecondary,
-                         background: Theme.subtleBg)
-        case .ok:
-            capsuleBadge(text: draft.zoneStatus.message, systemImage: "checkmark.seal.fill", tint: Theme.accentSuccess,
-                         background: Theme.accentSuccessSoft)
-        case .denied:
-            capsuleBadge(text: draft.zoneStatus.message, systemImage: "xmark.octagon.fill", tint: Theme.accentDanger,
-                         background: Theme.accentDangerSoft)
-        case .error:
-            capsuleBadge(text: draft.zoneStatus.message, systemImage: "exclamationmark.triangle.fill", tint: Theme.accentDanger,
-                         background: Theme.accentDangerSoft)
-        }
-    }
-
-    private func capsuleBadge(text: String, systemImage: String, tint: Color, background: Color) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: systemImage).font(.system(size: 10))
-            Text(text).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
-        }
-        .foregroundColor(tint)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(background))
-    }
-
     /// 底部独立脚条：左侧不可创建原因提示，右侧取消 + 创建任务 ⌘↩。
     private var footerBar: some View {
         HStack(spacing: 10) {
@@ -350,18 +310,6 @@ struct NewTaskView: View {
         }
     }
 
-    private func chooseDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "选择"
-        if panel.runModal() == .OK, let url = panel.url {
-            draft.projectDir = url.path
-            draft.resolveZone(store: store, immediate: true)
-        }
-    }
-
     private func submit() {
         draft.errorText = nil
         let items = draft.trimmedChecklist()
@@ -378,6 +326,7 @@ struct NewTaskView: View {
                          platform: draft.platform,
                          next: draft.next,
                          checklist: items,
+                         mainId: draft.mainId,
                          autoCopyBrief: draft.autoCopyBrief) { ok, createdID in
             draft.submitting = false
             if ok {
@@ -394,7 +343,9 @@ struct NewTaskView: View {
 final class NewTaskWindowController: NSObject, NSWindowDelegate {
     private let store: BoardStore
     private var window: NSWindow?
-    private let draft = NewTaskDraft()
+    private var draft = NewTaskDraft()
+    private var contextID = ""
+    private var savedDrafts: [String: NewTaskDraft] = [:]
     var onWindowClosed: ((NSWindow) -> Void)?
     var onCreated: ((String?) -> Void)?
 
@@ -402,18 +353,33 @@ final class NewTaskWindowController: NSObject, NSWindowDelegate {
         self.store = store
     }
 
-    func show() {
-        if window == nil {
-            let view = NewTaskView(
-                store: store,
-                draft: draft,
-                onClose: { [weak self] in self?.close() },
-                onCreated: { [weak self] createdID in
-                    self?.draft.reset()
-                    self?.close()
-                    self?.onCreated?(createdID)
-                }
-            )
+    func show(main: MainLineInfo? = nil) {
+        guard !draft.submitting else { bringToFront(); return }
+        let key = main?.id ?? ""
+        if key != contextID {
+            // 按入口保留未提交草稿，避免把别的主线甚至别的分区的内容带到当前项目。
+            savedDrafts[contextID] = draft
+            draft = savedDrafts.removeValue(forKey: key) ?? NewTaskDraft()
+            contextID = key
+        }
+        if let main, draft.projectDir.isEmpty {
+            draft.mainId = main.id
+            draft.projectDir = main.projectDir
+        }
+        draft.errorText = nil
+        draft.resolveZone(store: store, immediate: true)
+        let view = NewTaskView(
+            store: store, draft: draft,
+            onClose: { [weak self] in self?.close() },
+            onCreated: { [weak self] createdID in
+                self?.draft.reset()
+                self?.close()
+                self?.onCreated?(createdID)
+            }
+        )
+        if let hosting = window?.contentViewController as? NSHostingController<NewTaskView> {
+            hosting.rootView = view
+        } else {
             let hosting = NSHostingController(rootView: view)
             let w = NSWindow(contentViewController: hosting)
             w.title = "新建任务"
@@ -423,11 +389,6 @@ final class NewTaskWindowController: NSObject, NSWindowDelegate {
             w.delegate = self
             w.center()
             window = w
-        } else {
-            draft.errorText = nil
-            if !draft.projectDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                draft.resolveZone(store: store, immediate: true)
-            }
         }
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
@@ -453,5 +414,84 @@ final class NewTaskWindowController: NSObject, NSWindowDelegate {
     func bringToFront() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+// 两种新建表单共用实时分区检查与目录选择器。
+struct ProjectDirectoryFields: View {
+    @ObservedObject var store: BoardStore
+    @ObservedObject var draft: NewTaskDraft
+
+    var body: some View {
+        // 项目目录 + 实时分区徽章。
+        VStack(alignment: .leading, spacing: 5) {
+            Text("项目目录")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(Theme.textSecondary)
+            HStack(spacing: 8) {
+                TextField("选择或粘贴项目目录（必填）", text: $draft.projectDir)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .onChange(of: draft.projectDir) { _, _ in
+                        draft.handleProjectDirChange(store: store)
+                    }
+                Button {
+                    chooseDirectory()
+                } label: {
+                    Text("选择目录…")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.strongBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            zoneBadge
+        }
+    }
+
+    @ViewBuilder
+    private var zoneBadge: some View {
+        switch draft.zoneStatus.kind {
+        case .idle:
+            capsuleBadge(text: "未选择目录", systemImage: "folder.badge.questionmark", tint: Theme.textSecondary,
+                         background: Theme.subtleBg)
+        case .checking:
+            capsuleBadge(text: draft.zoneStatus.message, systemImage: "hourglass", tint: Theme.textSecondary,
+                         background: Theme.subtleBg)
+        case .ok:
+            capsuleBadge(text: draft.zoneStatus.message, systemImage: "checkmark.seal.fill", tint: Theme.accentSuccess,
+                         background: Theme.accentSuccessSoft)
+        case .denied:
+            capsuleBadge(text: draft.zoneStatus.message, systemImage: "xmark.octagon.fill", tint: Theme.accentDanger,
+                         background: Theme.accentDangerSoft)
+        case .error:
+            capsuleBadge(text: draft.zoneStatus.message, systemImage: "exclamationmark.triangle.fill", tint: Theme.accentDanger,
+                         background: Theme.accentDangerSoft)
+        }
+    }
+
+    private func capsuleBadge(text: String, systemImage: String, tint: Color, background: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage).font(.system(size: 10))
+            Text(text).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
+        }
+        .foregroundColor(tint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(background))
+    }
+
+    private func chooseDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            draft.projectDir = url.path
+            draft.resolveZone(store: store, immediate: true)
+        }
     }
 }

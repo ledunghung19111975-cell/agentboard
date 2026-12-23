@@ -14,7 +14,7 @@ import (
 )
 
 const newUsage = `用法：agentboard new --title "<标题>" --dir <项目目录> --check "<条款>" --check "<条款>"
-      [--zone <分区>] [--goal "<目标与范围>"] [--owner 用户|Agent|外部] [--next "<下一步>"] [--platform <平台名>]
+      [--zone <分区>] [--main M-NNN] [--goal "<目标与范围>"] [--owner 用户|Agent|外部] [--next "<下一步>"] [--platform <平台名>]
 
 --check 须写 2~5 条；--dir 省略时取当前目录；--zone 省略时按项目目录自动判定。
 `
@@ -40,6 +40,7 @@ func (f *repeatFlag) Set(v string) error {
 func cmdNew(c *cli, g globalOpts, args []string) error {
 	fs := c.flagSet("new")
 	var checks repeatFlag
+	mainID := fs.String("main", "", "挂载推进中的长期主线")
 	title := fs.String("title", "", "任务标题")
 	dir := fs.String("dir", ".", "项目目录")
 	zone := fs.String("zone", "", "分区名")
@@ -68,7 +69,7 @@ func cmdNew(c *cli, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	t, err := b.Create(model.CreateInput{
+	t, err := b.Create(model.CreateInput{MainID: *mainID,
 		Title:      *title,
 		ProjectDir: projectDir,
 		Zone:       *zone,
@@ -148,11 +149,11 @@ func cmdShow(c *cli, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	t, _, err := b.Get(args[0])
+	e, _, err := b.GetEntry(args[0], false)
 	if err != nil {
 		return err
 	}
-	printTask(c.out, t)
+	printTask(c.out, e)
 	return nil
 }
 
@@ -167,15 +168,16 @@ func cmdBrief(c *cli, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	t, _, err := b.Get(pos[0])
+	e, _, err := b.GetEntry(pos[0], false)
 	if err != nil {
 		return err
 	}
+	t := &e.Task
 	if !*copy {
-		fmt.Fprint(c.out, t.Brief())
+		fmt.Fprint(c.out, t.BriefWithContext(e.MainTitle))
 		return nil
 	}
-	if err := copyToClipboard(t.Brief()); err != nil {
+	if err := copyToClipboard(t.BriefWithContext(e.MainTitle)); err != nil {
 		return err
 	}
 	fmt.Fprintf(c.out, "已把 %s 的任务书复制到剪贴板\n", t.ID)

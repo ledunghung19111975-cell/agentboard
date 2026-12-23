@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watcher.update(dataDir: store.dataDir, configPath: store.configPath)
         store.onSnapshot = { [weak self] snap in
             self?.watcher.update(dataDir: snap.dataDir, configPath: snap.configPath)
+            self?.mainWindowController?.didRefresh()
         }
 
         newTaskController = NewTaskWindowController(store: store)
@@ -65,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindowController = MainWindowController(
             store: store,
             loginItem: loginItem,
-            onNewTask: { [weak self] in self?.openNewTaskWindow() },
+            onNewTask: { [weak self] main in self?.openNewTaskWindow(main: main) },
             onCopyMCPConfig: { [weak self] in self?.copyMCPConfig() }
         )
         mainWindowController?.onWindowClosed = { [weak self] closing in
@@ -124,9 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateActivationPolicy()
     }
 
-    func openNewTaskWindow() {
+    func openNewTaskWindow(main: MainLineInfo? = nil) {
         statusBar.closePopover()
-        newTaskController?.show()
+        newTaskController?.show(main: main)
         updateActivationPolicy()
     }
 
@@ -167,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskMenu.addItem(makeItem("打开看板主窗口", #selector(menuOpenMainWindow), "0", target: self))
         taskMenu.addItem(makeItem("新建任务", #selector(menuNewTask), "n", target: self))
         taskMenu.addItem(makeItem("搜索任务", #selector(menuFocusSearch), "f", target: self))
+        taskMenu.addItem(makeItem("切换长期主线抽屉", #selector(menuMainDrawer), "l", [.command, .shift], target: self))
         taskMenu.addItem(makeItem("历史归档", #selector(menuShowArchiveBrowser), "a", [.command, .shift], target: self))
         taskMenu.addItem(makeItem("刷新", #selector(menuRefresh), "r", target: self))
         taskMenu.addItem(.separator())
@@ -213,6 +215,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mainWindowController?.bringToFront()
         }
         mainWindowController?.focusSearch()
+    }
+
+    @objc private func menuMainDrawer() {
+        let opening = mainWindowController?.isVisible() != true
+        if opening { openMainWindow() } else { mainWindowController?.bringToFront() }
+        mainWindowController?.toggleMainDrawer(forceShow: opening)
     }
 
     @objc private func menuShowArchiveBrowser() {

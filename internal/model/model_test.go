@@ -266,10 +266,14 @@ func TestApplyProgress(t *testing.T) {
 			}
 		}
 	})
-	t.Run("待验收任务对 MCP 关闭", func(t *testing.T) {
+	t.Run("待验收任务禁止上报进度并引导原卡补交", func(t *testing.T) {
 		task := newTestTask(t, StatusReview, OwnerUser)
 		err := ApplyProgress(task, ProgressInput{Actor: ActorMCP, CheckItems: []string{"1"}, Now: testNow})
 		wantCode(t, err, CodeAlreadyPendingReview)
+		if e, _ := AsError(err); !strings.Contains(e.Hint, "不要用 force_new") ||
+			!strings.Contains(e.Hint, "原 task_id") || !strings.Contains(e.Hint, "task_submit_review") {
+			t.Errorf("应引导原卡补交：%q", e.Hint)
+		}
 		if done, _ := task.Progress(); done != 0 {
 			t.Error("被拒后不该勾上清单")
 		}
@@ -307,6 +311,9 @@ func TestApplySubmitReview(t *testing.T) {
 	if task.Status != StatusReview || task.Owner != OwnerUser {
 		t.Errorf("重复提交不该改状态或责任方，实际 %s/%s", task.Status, task.Owner)
 	}
+	if task.Next != "验收：补了压测" {
+		t.Errorf("重复提交应刷新验收摘要，实际 %q", task.Next)
+	}
 	if task.Platform != "Codex" {
 		t.Errorf("重复提交不该改写首个提交平台，实际 %s", task.Platform)
 	}
@@ -316,6 +323,17 @@ func TestApplySubmitReview(t *testing.T) {
 	if len(task.ReviewLog) != logs+1 || !strings.Contains(task.LatestReviewNote(), "[ZCode 补充待验收] 补了压测") {
 		t.Errorf("重复提交应追加一条记录，实际 %v", task.ReviewLog)
 	}
+	t.Run("补交长摘要只截断下一步", func(t *testing.T) {
+		task := newTestTask(t, StatusReview, OwnerUser)
+		in := second
+		in.Summary = strings.Repeat("新", MaxNextRunes)
+		if err := ApplySubmitReview(task, in); err != nil {
+			t.Fatal(err)
+		}
+		if task.Next != "验收："+strings.Repeat("新", MaxNextRunes-4)+"…" || !strings.Contains(task.LatestReviewNote(), in.Summary) {
+			t.Errorf("下一步应按字符截断，补交记录应保留全文：%q / %q", task.Next, task.LatestReviewNote())
+		}
+	})
 
 	for name, mut := range map[string]func(*SubmitInput){
 		"缺 summary":      func(in *SubmitInput) { in.Summary = " " },
@@ -452,6 +470,11 @@ func TestBriefAndViews(t *testing.T) {
 	}
 	if task.LatestReviewNote() != "" {
 		t.Error("没有记录时最近记录应为空")
+	}
+	review := newTestTask(t, StatusReview, OwnerUser).Brief()
+	if strings.Contains(review, "不要试图修改待验收") || !strings.Contains(review, "禁止用 force_new") ||
+		!strings.Contains(review, "原 task_id 调用 task_submit_review") || !strings.Contains(review, "先打回原卡") {
+		t.Errorf("复制待验收任务书应指引原卡补交或人工打回：\n%s", review)
 	}
 	if data, err := json.Marshal(E("X", "消息").WithHint("提示")); err != nil || !strings.Contains(string(data), `"hint":"提示"`) {
 		t.Errorf("业务错误应可序列化给 MCP：%s %v", data, err)

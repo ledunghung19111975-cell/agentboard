@@ -112,7 +112,7 @@ func (e *hookEnv) appendEvent(ev events.Event) {
 
 func TestSessionStartWithRelatedCards(t *testing.T) {
 	e := newHookEnv(t)
-	e.seedTask("T-009", "personal", e.personal, "AI医助-架构图绘制", "Antigravity")
+	e.seedTask("T-009", "personal", e.personal, "示例项目-架构图绘制", "Antigravity")
 	out := e.run(ProviderClaude, "", `{"hook_event_name":"SessionStart","session_id":"s1","cwd":"`+e.personal+`"}`)
 	if out == "" {
 		t.Fatal("有相关活跃卡时应输出摘要")
@@ -130,7 +130,7 @@ func TestSessionStartWithRelatedCards(t *testing.T) {
 		t.Errorf("hookEventName = %s", payload.HookSpecificOutput.HookEventName)
 	}
 	msg := payload.HookSpecificOutput.AdditionalContext
-	for _, want := range []string{"当前分区 personal 活跃任务", "T-009", "AI医助-架构图绘制", "Antigravity", "task_submit_review", "force_new"} {
+	for _, want := range []string{"当前分区 personal 活跃任务", "T-009", "示例项目-架构图绘制", "Antigravity", "task_submit_review", "force_new"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("摘要缺 %q：%s", want, msg)
 		}
@@ -833,5 +833,57 @@ func TestZcodeSessionAndPromptReject(t *testing.T) {
 	}
 	if got, _, err := b.Get(t1.ID); err != nil || got.Status != model.StatusDoing {
 		t.Fatalf("ZCode 口令打回后任务应退回进行中：%v %v", got, err)
+	}
+}
+
+func TestMainContextAndAcceptedNotice(t *testing.T) {
+	ev := events.Event{Type: events.TypeAccepted, TaskID: "T-001", Title: "阶段"}
+	if line := notifyLine(ev); !strings.HasSuffix(line, "已被用户验收通过并归档。") {
+		t.Fatal(line)
+	}
+	ev.Reason = "已派生下一步 T-002"
+	if line := notifyLine(ev); !strings.HasSuffix(line, "已被用户验收通过并归档（已派生下一步 T-002）。") {
+		t.Fatal(line)
+	}
+	e := newHookEnv(t)
+	st, err := store.Open(e.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.WithLock(func(tx *store.Tx) error {
+		for i, dir := range []string{e.personal, e.personal, e.personal, e.denied} {
+			m := &model.MainLine{ID: fmt.Sprintf("M-%03d", i+1), Title: strings.Repeat("长", 200), Status: model.MainStatusActive, Zone: "personal", ProjectDir: dir}
+			if _, err := tx.SaveMain(m, ""); err != nil {
+				return err
+			}
+		}
+		read := func(cwd string) string {
+			return e.run(ProviderClaude, "", fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"demo","cwd":%q}`, cwd))
+		}
+		if out := read(e.denied); out != "" {
+			t.Fatalf("禁区输出 %s", out)
+		}
+		out := read(e.personal)
+		if !strings.Contains(out, "本目录暂无活跃卡") || strings.Count(out, "关联主线：") != 2 || strings.Contains(out, strings.Repeat("长", 24)) || !strings.Contains(out, "main_id") {
+			t.Fatal(out)
+		}
+		for i := 1; i <= 12; i++ {
+			e.seedTask(fmt.Sprintf("T-%03d", i), "personal", e.personal, strings.Repeat("测", 100), "Codex")
+		}
+		var resp struct {
+			Output struct {
+				Msg string `json:"additionalContext"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.Unmarshal([]byte(read(e.personal)), &resp); err != nil {
+			return err
+		}
+		if len([]rune(resp.Output.Msg)) > 400 || !strings.Contains(resp.Output.Msg, "T-001") {
+			t.Fatal(resp)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -111,7 +111,11 @@ func Run(ctx context.Context, in Input) string {
 
 	switch eventName {
 	case EventSessionStart:
-		return sessionStart(ctx, in.Provider, log, cursor, dataDir, zoneName, resolved, now)
+		zone, err := cfg.Zones.ByName(zoneName)
+		if err != nil {
+			return ""
+		}
+		return sessionStart(ctx, in.Provider, log, cursor, dataDir, zone, resolved, now)
 	case EventUserPrompt, EventPreInvocation:
 		return handlePromptOrInvoke(ctx, in.Provider, eventName, cfg, log, cursor, dataDir, zoneName, resolved, prompt, now)
 	}
@@ -240,17 +244,8 @@ func resolveZone(cfg *config.Config, cwdRaw string) (zoneName, resolved string) 
 	if err != nil {
 		return "", ""
 	}
-	// 跨区/禁区符号链接硬拦截：字面路径落在其他分区、多区冲突或任一分区 deny_roots 内时拒绝。
-	if lexical := model.LexicalPath(abs); lexical != res {
-		lexicalZone, err := cfg.Zones.MatchLexical(lexical)
-		if err != nil || (lexicalZone != nil && lexicalZone.Name != zone.Name) {
-			return "", ""
-		}
-		for _, z := range cfg.Zones {
-			if model.WithinAny(z.DenyRoots, lexical) {
-				return "", ""
-			}
-		}
+	if cfg.Zones.CheckLexicalPath(abs, res, zone) != nil {
+		return "", ""
 	}
 	return zone.Name, res
 }
@@ -302,7 +297,7 @@ func listZoneTasks(dataDir, zone string) []taskSummary {
 }
 
 // sessionStart 分支 A：初始化游标后注入当前目录相关的活跃卡摘要。
-func sessionStart(ctx context.Context, provider string, log *events.Log, cursor, dataDir, zoneName, resolved string, now time.Time) string {
+func sessionStart(ctx context.Context, provider string, log *events.Log, cursor, dataDir string, zone *model.Zone, resolved string, now time.Time) string {
 	latest, err := log.LatestSeq()
 	if err != nil {
 		return ""
@@ -315,7 +310,8 @@ func sessionStart(ctx context.Context, provider string, log *events.Log, cursor,
 	if ctx.Err() != nil {
 		return ""
 	}
-	msg := buildSessionStartMessage(zoneName, resolved, listZoneTasks(dataDir, zoneName))
+	msg := buildSessionStartMessage(zone.Name, resolved, listZoneTasks(dataDir, zone.Name))
+	msg = appendRelatedMains(ctx, msg, dataDir, zone, resolved)
 	if msg == "" {
 		return ""
 	}
@@ -580,7 +576,10 @@ func notifyLine(ev events.Event) string {
 		return "[AgentBoard 通知] 任务 " + task + "「" + title + "」已被用户打回" + reason +
 			"，已退回「进行中」，请结合打回原因返工并重新 task_submit_review。"
 	case events.TypeAccepted:
-		return "[AgentBoard 通知] 任务 " + task + "「" + title + "」已被用户验收通过并归档。"
+		if ev.Reason != "" {
+			reason = "（" + ev.Reason + "）"
+		}
+		return "[AgentBoard 通知] 任务 " + task + "「" + title + "」已被用户验收通过并归档" + reason + "。"
 	case events.TypeVoided:
 		return "[AgentBoard 通知] 任务 " + task + "「" + title + "」已被用户作废归档" + reason + "。"
 	case events.TypePaused:
@@ -685,4 +684,37 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// 不打开看板、不取锁。先完整保留任务摘要，剩余预算只追加能放下的整行。
+func appendRelatedMains(ctx context.Context, msg, dataDir string, z *model.Zone, resolved string) string {
+	dir := filepath.Join(dataDir, store.DirMains)
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return msg
+	}
+	shown := 0
+	for _, f := range files {
+		if ctx.Err() != nil || shown == 2 {
+			break
+		}
+		id, ok := strings.CutSuffix(f.Name(), ".md")
+		if !ok || !f.Type().IsRegular() || !model.ValidMainID(id) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, f.Name()))
+		if err != nil {
+			continue
+		}
+		m, err := model.UnmarshalMain(data, id)
+		if err != nil || m.Zone != z.Name || m.Status != model.MainStatusActive || !z.Allows(m.ProjectDir) || !events.Related(m.ProjectDir, resolved) {
+			continue
+		}
+		line := "\n关联主线：" + id + "「" + truncateRunes(m.Title, 24) + "」（建子卡可传 main_id）"
+		if utf8.RuneCountInString(msg)+utf8.RuneCountInString(line) <= maxMessageRunes {
+			msg += line
+			shown++
+		}
+	}
+	return msg
 }

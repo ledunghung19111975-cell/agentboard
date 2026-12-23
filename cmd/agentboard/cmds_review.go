@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -85,9 +86,43 @@ func cmdSubmit(c *cli, g globalOpts, args []string) error {
 func cmdAccept(c *cli, g globalOpts, args []string) error {
 	fs := c.flagSet("accept")
 	dialog := fs.Bool("dialog", false, "用系统弹窗确认（供菜单栏调用）")
+	title := fs.String("next-title", "", "下一步标题")
+	status := fs.String("next-status", "todo", "todo 或 paused")
+	owner := fs.String("next-owner", string(model.OwnerUser), "下一步责任方")
+	mainID := fs.String("next-main", "", "主线编号或 none")
 	args, err := c.parseArgs(fs, args)
-	if err != nil || len(args) != 1 {
-		return &usageError{"用法：agentboard accept <ID> [--dialog]\n"}
+	used := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { used[f.Name] = true })
+	hasNext := used["next-title"] || used["next-status"] || used["next-owner"] || used["next-main"]
+	if err != nil || len(args) != 1 || hasNext && (used["dialog"] || strings.TrimSpace(*title) == "") {
+		return &usageError{"用法：agentboard accept <ID> [--dialog | --next-title <标题> [--next-status todo|paused] [--next-owner 用户|Agent|外部] [--next-main M-NNN|none]]\n"}
+	}
+	var follow *board.FollowUpInput
+	if hasNext {
+		follow = &board.FollowUpInput{Title: strings.Join(strings.Fields(*title), " "), Owner: model.Owner(*owner)}
+		switch *status {
+		case "todo":
+			follow.InitialStatus = model.StatusTodo
+		case "paused":
+			follow.InitialStatus = model.StatusPaused
+		default:
+			return &usageError{"--next-status 只接受 todo 或 paused\n"}
+		}
+		if used["next-main"] {
+			if *mainID == "none" {
+				*mainID = ""
+			} else {
+				id, e := model.CanonicalMainID(*mainID)
+				if e != nil {
+					return &usageError{"--next-main 只接受主线编号或 none\n"}
+				}
+				*mainID = id
+			}
+			follow.MainID = mainID
+		}
+		if err := model.ValidateFollowUp(model.FollowUpTaskInput{Title: follow.Title, Owner: follow.Owner, InitialStatus: follow.InitialStatus}); err != nil {
+			return &usageError{err.Error() + "\n"}
+		}
 	}
 	// 这是工作流闸门而非沙箱：终端模式拒绝管道与重定向，防止脚本批量误批；--dialog 是菜单栏入口，用系统弹窗替代输入编号。
 	if !*dialog && !c.isTTY() {
@@ -97,7 +132,8 @@ func cmdAccept(c *cli, g globalOpts, args []string) error {
 	if err != nil {
 		return err
 	}
-	t, sha, err := b.Get(args[0])
+	entry, _, err := b.GetEntry(args[0], false)
+	t, sha := &entry.Task, entry.SHA256
 	if err != nil {
 		return err
 	}
@@ -114,7 +150,17 @@ func cmdAccept(c *cli, g globalOpts, args []string) error {
 			return nil
 		}
 	} else {
-		printTask(c.out, t)
+		printTask(c.out, entry)
+		if follow != nil {
+			label := "继承原主线（不可用时转独立卡）"
+			if follow.MainID != nil {
+				label = *follow.MainID
+				if label == "" {
+					label = "独立卡"
+				}
+			}
+			fmt.Fprintf(c.out, "\n下一步将创建「%s」 · %s · %s · %s\n", follow.Title, follow.InitialStatus, follow.Owner, label)
+		}
 		fmt.Fprintf(c.out, "\n输入任务编号 %s 确认验收通过（输入其他内容取消）：", t.ID)
 		line, err := readLine(c.in)
 		if err != nil {
@@ -125,13 +171,20 @@ func cmdAccept(c *cli, g globalOpts, args []string) error {
 			return nil
 		}
 	}
-	if err := b.Accept(t.ID, sha); err != nil {
+	outcome, err := b.AcceptWithFollowUp(t.ID, sha, follow)
+	if err != nil {
 		return err
 	}
 	if *dialog {
 		fmt.Fprintf(c.out, "已验收通过，归档到 %s\n", archivePath(b, store.DirArchiveDone, t.ID))
 	} else {
 		fmt.Fprintf(c.out, "\n已验收通过，归档到 %s\n", archivePath(b, store.DirArchiveDone, t.ID))
+	}
+	if outcome.Spawned != nil {
+		fmt.Fprintf(c.out, "已派生下一步 %s（%s）\n", outcome.Spawned.Task.ID, outcome.Spawned.Task.Status)
+	}
+	if outcome.InheritedMainDropped {
+		fmt.Fprintln(c.out, "原主线已完结或缺失，下一步为独立卡。")
 	}
 	return nil
 }

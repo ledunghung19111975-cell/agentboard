@@ -1,6 +1,18 @@
 import SwiftUI
 import AppKit
 
+enum InspectorMode: Equatable {
+    case task, main, archivedStage(TaskItem, returnMainID: String)
+}
+
+enum MainEditorMode: Identifiable {
+    case create, edit(MainLineInfo)
+    var id: String {
+        if case .edit(let main) = self { return main.id }
+        return "create"
+    }
+}
+
 // 看板筛选与选中状态（纯 ObservableObject，不使用会被 SwiftUIMacros 展开的宏属性）。
 @MainActor
 final class KanbanFilterState: ObservableObject {
@@ -22,6 +34,39 @@ final class KanbanFilterState: ObservableObject {
     @Published var pendingDetailAction: DetailActionDraft.ActiveForm?
     /// 上一次快照已知的任务 ID 集合，用于识别当前选中卡被归档/作废。
     var knownTaskIDs: Set<String> = []
+    @Published var mainDrawerVisible = false
+    @Published var showFinishedMains = false
+    @Published var mainFilter: MainFilter = .all
+    @Published var inspectorMode: InspectorMode = .task
+    @Published var inspectedMainID: String?
+    @Published var mainEditorMode: MainEditorMode?
+    @Published var narrowToolbar = false
+
+    func selectTask(_ id: String) {
+        inspectorMode = .task
+        selectedTaskID = id
+        pendingDetailAction = nil
+        inspectorVisible = true
+    }
+
+    func inspectMain(_ id: String, store: BoardStore, filter: Bool = false) {
+        if filter { mainFilter = .main(id) }
+        inspectorMode = .main
+        selectedTaskID = nil
+        pendingDetailAction = nil
+        inspectedMainID = id
+        inspectorVisible = true
+        store.loadMainTimeline(id: id)
+    }
+
+    func exitInspector(store: BoardStore) {
+        guard !inlineFormActive else { return }
+        if case .archivedStage(_, let id) = inspectorMode {
+            inspectMain(id, store: store)
+        } else {
+            inspectorVisible = false
+        }
+    }
 }
 
 // MARK: - 原生一体化顶栏子视图（托管于 MainWindowController 的 NSToolbar）
@@ -47,15 +92,31 @@ struct KanbanToolbarLeftView: View {
     }
 
     var body: some View {
-        let badge = BoardLogic.badge(snapshot: store.snapshot, error: store.loadError)
+        let badge = BoardLogic.badge(snapshot: store.snapshot, error: store.loadError, showTodoInBadge: true)
         HStack(spacing: 8) {
+            Button {
+                filterState.mainDrawerVisible.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sidebar.left")
+                    Text("\(store.mainLines.filter { $0.info.isActive }.count)").monospacedDigit()
+                }
+                .frame(width: 48, height: 28)
+                .foregroundColor(filterState.mainDrawerVisible ? Theme.accentPrimary : Theme.textSecondary)
+                .background(RoundedRectangle(cornerRadius: 7).fill(filterState.mainDrawerVisible ? Theme.accentPrimarySoft : Theme.subtleBg))
+            }
+            .buttonStyle(.plain)
+            .help("展开/收起长期主线抽屉 ⌘⇧L")
+            .accessibilityLabel("切换长期主线抽屉")
             HStack(spacing: 7) {
-                AppIconBadge(size: 20)
-                Text("AgentBoard")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Theme.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize()
+                if !filterState.narrowToolbar {
+                    AppIconBadge(size: 20)
+                    Text("AgentBoard")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Theme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
                 toolbarSummary(badge)
             }
 
@@ -166,7 +227,7 @@ struct KanbanToolbarSearchView: View {
             }
         }
         .padding(.horizontal, 9)
-        .frame(width: 210, height: 28)
+        .frame(width: filterState.narrowToolbar ? 165 : 210, height: 28)
         .background(RoundedRectangle(cornerRadius: 7).fill(Theme.cardBg))
         .overlay(
             RoundedRectangle(cornerRadius: 7).stroke(
@@ -186,7 +247,7 @@ struct KanbanToolbarSearchView: View {
             searchFocused = false
             NSApp.keyWindow?.makeFirstResponder(nil)
         }
-        .help("按编号、标题、平台、目标或下一步搜索（⌘F）")
+        .help("按编号、主线、标题、平台、目标或下一步搜索（⌘F）")
     }
 }
 
@@ -215,15 +276,24 @@ struct KanbanToolbarRightView: View {
                 store.refresh(source: "window-button")
             }
 
-            ToolbarPrimaryButton(
-                title: "新建",
-                systemImage: "plus",
-                helpText: "新建任务（⌘N）"
-            ) {
-                onNewTask()
+            Menu {
+                Button("新建执行任务卡…") { onNewTask() }
+                Button("新建长期主线…") { filterState.mainEditorMode = .create }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                    Text("新建")
+                    Image(systemName: "chevron.down").font(.system(size: 9))
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white).padding(.horizontal, 9).frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.accentPrimary))
             }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("新建任务（⌘N）或长期主线")
 
             Menu {
+                Toggle("顶栏显示「待开始」计数", isOn: $store.showTodoInBadge)
                 Button("复制通用 MCP 配置") { onCopyMCPConfig() }
                 Divider()
                 Button("打开配置文件") { store.openConfigFile() }
@@ -253,6 +323,9 @@ struct KanbanToolbarRightView: View {
                 isActive: filterState.inspectorVisible
             ) {
                 filterState.inspectorVisible.toggle()
+                if filterState.inspectorVisible, filterState.inspectorMode == .main, let id = filterState.inspectedMainID {
+                    store.loadMainTimeline(id: id)
+                }
             }
         }
         .frame(height: 30)
@@ -275,7 +348,8 @@ struct KanbanToolbarRightView: View {
 
 /// 工作区响应式布局度量：与原型断点对齐（<1120 -> 274pt，<1320 -> 304pt，>=1320 -> 340pt），
 /// 确保 960pt 最小宽下四列看板与右侧详情同屏完整展示、无裁切。
-private struct WorkspaceLayoutMetrics {
+struct WorkspaceLayoutMetrics {
+    static let drawerWidth: CGFloat = 224
     let totalWidth: CGFloat
     let totalHeight: CGFloat
     let inspectorWidth: CGFloat
@@ -289,7 +363,7 @@ private struct WorkspaceLayoutMetrics {
     let columnHeight: CGFloat
     let needsHorizontalScroll: Bool
 
-    init(totalWidth: CGFloat, totalHeight: CGFloat, inspectorVisible: Bool, columnCount: Int) {
+    init(totalWidth: CGFloat, totalHeight: CGFloat, drawerVisible: Bool, inspectorVisible: Bool, columnCount: Int) {
         let safeW = max(0, totalWidth)
         let safeH = max(0, totalHeight)
         self.totalWidth = safeW
@@ -306,7 +380,7 @@ private struct WorkspaceLayoutMetrics {
         self.inspectorWidth = inspW
         self.inspectorCompact = inspW <= 280
 
-        let bW = max(0, safeW - (inspectorVisible ? inspW + 1 : 0))
+        let bW = max(0, safeW - (drawerVisible ? Self.drawerWidth + 1 : 0) - (inspectorVisible ? inspW + 1 : 0))
         self.boardWidth = bW
 
         let compact = bW < 840
@@ -333,12 +407,19 @@ struct KanbanBoardView: View {
     @ObservedObject var store: BoardStore
     @ObservedObject var filterState: KanbanFilterState
 
+    let onNewSubtask: (MainLineInfo) -> Void
+
+    private var filteredMain: MainLineSummary? {
+        guard case .main(let id) = filterState.mainFilter else { return nil }
+        return store.mainLines.first { $0.id == id }
+    }
+
     private var allTasks: [TaskItem] {
         store.snapshot?.tasks ?? []
     }
 
     private var filteredTasks: [TaskItem] {
-        BoardLogic.filter(allTasks, zone: filterState.zone, owner: filterState.owner, query: filterState.query)
+        BoardLogic.filter(allTasks, zone: filterState.zone, owner: filterState.owner, mainFilter: filterState.mainFilter, query: filterState.query)
     }
 
     private var columns: [KanbanColumn] {
@@ -363,6 +444,7 @@ struct KanbanBoardView: View {
     private func resetFilters() {
         filterState.zone = ""
         filterState.owner = ""
+        filterState.mainFilter = .all
         filterState.query = ""
     }
 
@@ -384,15 +466,23 @@ struct KanbanBoardView: View {
                 Divider().overlay(Theme.hairline)
                 errorBanners
                 GeometryReader { proxy in
-                    let metrics = WorkspaceLayoutMetrics(
-                        totalWidth: proxy.size.width,
-                        totalHeight: proxy.size.height,
-                        inspectorVisible: filterState.inspectorVisible,
-                        columnCount: columns.count
-                    )
+                    let metrics = layout(proxy.size)
                     HStack(spacing: 0) {
-                        boardColumns(metrics: metrics)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        if filterState.mainDrawerVisible {
+                            MainDrawerView(store: store, state: filterState)
+                                .frame(width: WorkspaceLayoutMetrics.drawerWidth)
+                            Divider().overlay(Theme.hairline)
+                        }
+                        VStack(spacing: 0) {
+                            if filterState.mainFilter != .all {
+                                MainContextStrip(store: store, state: filterState, main: filteredMain, onNew: onNewSubtask)
+                            }
+                            GeometryReader { canvas in
+                                boardColumns(metrics: layout(CGSize(width: metrics.totalWidth, height: canvas.size.height)))
+                                    .frame(width: canvas.size.width, height: canvas.size.height, alignment: .topLeading)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         if filterState.inspectorVisible {
                             Divider().overlay(Theme.hairline)
                             inspectorPane(compact: metrics.inspectorCompact)
@@ -412,6 +502,9 @@ struct KanbanBoardView: View {
         }
         .animation(.easeOut(duration: 0.2), value: store.actionNotice)
         .frame(minWidth: 960, minHeight: 540)
+        .sheet(item: $filterState.mainEditorMode) { mode in
+            MainLineEditorSheet(store: store, state: filterState, mode: mode)
+        }
         .sheet(isPresented: $filterState.archiveVisible) {
             ArchiveBrowserView(store: store) {
                 filterState.archiveVisible = false
@@ -428,7 +521,7 @@ struct KanbanBoardView: View {
         }
         .onChange(of: taskIDList) { _, newIDs in
             let newSet = Set(newIDs)
-            if let sel = filterState.selectedTaskID,
+            if filterState.inspectorMode == .task, let sel = filterState.selectedTaskID,
                filterState.knownTaskIDs.contains(sel),
                !newSet.contains(sel) {
                 // 选中卡已在本地或外部归档/作废：清理选中与右键触发的待处理动作，
@@ -440,6 +533,11 @@ struct KanbanBoardView: View {
             }
             filterState.knownTaskIDs = newSet
         }
+    }
+
+    private func layout(_ size: CGSize) -> WorkspaceLayoutMetrics {
+        WorkspaceLayoutMetrics(totalWidth: size.width, totalHeight: size.height, drawerVisible: filterState.mainDrawerVisible,
+                               inspectorVisible: filterState.inspectorVisible, columnCount: 4)
     }
 
     private func clearWindowFocusIfNotSearching() {
@@ -553,6 +651,15 @@ struct KanbanBoardView: View {
                 Text("无法加载任务数据，请检查上方错误提示").font(.callout).foregroundColor(Theme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let main = filteredMain, main.liveCount == 0 {
+            VStack(spacing: 10) {
+                Image(systemName: "checkmark.circle").font(.largeTitle).foregroundColor(Theme.accentSuccess)
+                Text("暂无活跃子卡 · 已完成 \(main.doneCount) 个阶段").foregroundColor(Theme.textSecondary)
+                if main.info.isActive {
+                    Button("+ 新建下一步子卡") { onNewSubtask(main.info) }.buttonStyle(.borderedProminent)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !allTasks.isEmpty && filteredTasks.isEmpty && isFiltering {
             VStack(spacing: 10) {
                 Image(systemName: "line.3.horizontal.decrease.circle").font(.largeTitle).foregroundColor(Theme.textSecondary)
@@ -573,8 +680,7 @@ struct KanbanBoardView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .onExitCommand {
                 // 焦点不在任何输入框 / 内联表单时按 Esc：收起右侧 Inspector。
-                guard !filterState.inlineFormActive else { return }
-                filterState.inspectorVisible = false
+                filterState.exitInspector(store: store)
             }
         }
     }
@@ -629,13 +735,10 @@ struct KanbanBoardView: View {
                                 hasMultipleZones: hasMultipleZones,
                                 isSelected: filterState.selectedTaskID == task.id,
                                 compact: metrics.boardCompact,
-                                onTap: {
-                                    filterState.selectedTaskID = task.id
-                                    filterState.inspectorVisible = true
-                                },
+                                onTap: { filterState.selectTask(task.id) },
+                                onMain: { filterState.inspectMain(task.mainId, store: store) },
                                 onFormAction: { action in
-                                    filterState.selectedTaskID = task.id
-                                    filterState.inspectorVisible = true
+                                    filterState.selectTask(task.id)
                                     filterState.pendingDetailAction = action
                                 }
                             )
@@ -661,6 +764,29 @@ struct KanbanBoardView: View {
 
     @ViewBuilder
     private func inspectorPane(compact: Bool) -> some View {
+        switch filterState.inspectorMode {
+        case .task:
+            taskPane(compact: compact)
+        case .main:
+            MainDetailView(store: store, state: filterState, onNew: onNewSubtask)
+        case .archivedStage(let task, let id):
+            VStack(spacing: 0) {
+                HStack {
+                    Button("← 返回主线阶段链") { filterState.inspectMain(id, store: store) }
+                    Spacer()
+                    Button { filterState.inspectorVisible = false } label: { Image(systemName: "xmark") }
+                }
+                .buttonStyle(.plain).font(.caption).padding(.horizontal, 12).frame(height: 32)
+                Divider()
+                TaskDetailView(store: store, task: task, isCompact: compact, isReadOnlyArchive: true,
+                               onCloseInspector: { filterState.inspectMain(id, store: store) })
+            }
+            .onExitCommand { filterState.inspectMain(id, store: store) }
+        }
+    }
+
+    @ViewBuilder
+    private func taskPane(compact: Bool) -> some View {
         if let task = selectedTask {
             VStack(spacing: 0) {
                 if isSelectedHiddenByFilter {
@@ -712,14 +838,13 @@ struct KanbanBoardView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.windowBg)
             .onExitCommand {
-                guard !filterState.inlineFormActive else { return }
-                filterState.inspectorVisible = false
+                filterState.exitInspector(store: store)
             }
         }
     }
 }
 
-/// 看板卡片 4 层精排：编号行 / 标题 / 3pt 进度条 /（非紧凑进行中与待开始的 1 行「下一步」摘要）/ 元信息行，
+/// 待验收卡始终显示一行摘要，待开始与进行中卡只在非紧凑布局显示下一步。
 /// 带悬停边框与阴影抬升反馈，并按当前状态提供严格对齐 Go 状态机的右键菜单。
 private struct KanbanCardView: View {
     let task: TaskItem
@@ -728,6 +853,7 @@ private struct KanbanCardView: View {
     let isSelected: Bool
     let compact: Bool
     let onTap: () -> Void
+    let onMain: () -> Void
     /// 右键菜单动作：选中该卡并展开 Inspector，由 TaskDetailView 消费展开对应内联表单。
     let onFormAction: (DetailActionDraft.ActiveForm) -> Void
     @StateObject private var hover = HoverModel()
@@ -770,12 +896,21 @@ private struct KanbanCardView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
             TaskProgressBar(done: task.progressDone, total: task.progressTotal)
-            if !compact && (task.status == BoardStatus.doing || task.status == BoardStatus.todo) && !task.next.isEmpty {
+            if !task.mainTitle.isEmpty {
+                Button(action: onMain) {
+                    Text("↳ \(task.mainTitle)").font(.system(size: 10.5))
+                        .foregroundColor(Theme.textSecondary).lineLimit(1)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Theme.subtleBg))
+                }.buttonStyle(.plain).help("查看主线阶段链")
+            }
+            if !task.next.isEmpty && (isReview || (!compact && isActiveStatus)) {
                 Text(task.next)
                     .font(.system(size: 10.5))
                     .foregroundColor(Theme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(task.next)
             }
             HStack(spacing: 4) {
                 Text(task.platform.isEmpty ? task.owner : task.platform)

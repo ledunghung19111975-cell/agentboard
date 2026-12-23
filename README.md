@@ -6,7 +6,9 @@
 - **跨平台任务书**：一份标准化任务书贴给任意支持 MCP 的 Agent，进度汇到同一块看板。
 - **干净**：核心是单二进制、纯终端界面，没有 HTML / WebView / Electron；macOS 另有可选的原生 SwiftUI App（免 99 美元公证，见 [macos/README.md](macos/README.md)）；数据是本地 Markdown 文件，不联网、不写遥测。
 
-当前状态：核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）+ 一键托管接入（`enable` / `status` / `disable`）与 Hook 感知闭环（开场摘要、验收/打回自动通知、聊天口令打回）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
+v1.4 新增长期主线与验收接力。按 `⌘⇧L` 打开主线抽屉，可以回看已归档阶段，或在验收时顺手创建下一张任务卡。主线本身不占用菜单栏提醒。
+
+核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）+ 一键托管接入（`enable` / `status` / `disable`）与 Hook 感知闭环（开场摘要、验收/打回自动通知、聊天口令打回）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
 
 ## 闭环
 
@@ -42,7 +44,7 @@ bash macos/build.sh --install-cli   # 仅用 CLI/TUI 时改用：go build -o ~/.
 agentboard enable                   # 幂等刷新各客户端 MCP 与 Hook 配置；先看计划可加 --dry-run
 ```
 
-更新后重启或新开 Agent 客户端会话即可生效（Codex 首次启用 Hook 需在会话内运行 `/hooks` 信任）。
+更新后重新打开 Mac App，并重启使用 AgentBoard 的 MCP 客户端。运行 `agentboard main ls` 确认 CLI 已支持主线。旧版可能无法读取带 `main_id` 或 `from_task_id` 的卡片，请同步升级各个入口。Codex 首次启用 Hook 需在会话里运行 `/hooks` 信任。
 
 ## 五分钟上手
 
@@ -69,17 +71,41 @@ agentboard submit T-002 "做完了" "逐条核对过"   # 进行中 → 待验�
 
 命令行同样可以验收：`agentboard accept T-001`（交互式终端里要输入任务编号确认；菜单栏调用加 `--dialog`，弹系统确认框）、`agentboard reject T-001 "<原因>"`。
 
+## 长期主线与验收接力
+
+同一项目可以有多条主线，也可以保留独立任务。下面以发布手册为例。在已配置的项目目录里运行，按实际输出替换示例编号。
+
+```sh
+agentboard main new --title "发布手册" --dir . --goal "交付可复现的安装说明"
+agentboard new --main M-001 --title "整理手册" --dir . \
+  --check "写出安装步骤" --check "复核示例"
+agentboard main show M-001
+```
+
+当第一张卡已提交待验收，检查产物后可在交互式终端执行以下命令。核对摘要，再输入源卡编号确认。
+
+```sh
+agentboard accept T-001 --next-title "补充发布说明" --next-status todo --next-owner 用户
+```
+
+新卡继承源卡目录，并用 `from_task_id` 记录来源。默认接入原卡仍在推进的主线，原主线缺失或已完结时改建独立卡并提示。主线文件损坏会中止接力。用 `--next-main none` 明确建独立卡，或指定同分区的活跃主线。用 `--next-status paused` 可先暂缓，恢复后进入进行中。所有 `--next-*` 选项都要求提供 `--next-title`，且不能与 `--dialog` 同用。
+
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `new --title --dir --check … [--zone --goal --owner --next --platform]` | 建任务。`--dir` 省略取当前目录，`--zone` 省略按目录自动判定 |
+| `main new --title <标题> [--dir .] [--goal <目标>] [--zone <分区>]` | 建主线，默认项目目录为当前目录 |
+| `main ls [--zone <分区>] [--all]` / `main show <M-NNN>` | 列出推进中的主线，`--all` 包含已完结主线。`show` 查看阶段链 |
+| `main edit <M-NNN> [--title <标题>] [--goal <目标>]` | 修改标题或目标，目录固定 |
+| `main finish <M-NNN>` / `main reopen <M-NNN>` | 完结或重新激活主线。保留原有子卡及历史，完结期间不能挂新卡 |
+| `new --title --dir --check … [--zone --goal --owner --next --platform --main]` | 建任务。`--dir` 省略取当前目录，`--zone` 省略按目录自动判定 |
 | `ls [--zone --status --owner --paused]` | 列出任务，默认不含已暂停 |
 | `show <ID>` | 查看任务全文 |
 | `brief <ID> [--copy]` | 输出标准化任务书；`--copy` 直接进剪贴板 |
 | `open <ID> [序号] [--reveal]` | 用系统默认应用打开产物；`--reveal` 在文件管理器里定位 |
 | `start <ID> [--platform <平台>] [--next "<下一步>"]` | 待开始 → 进行中。给了平台表示已派给该平台的 Agent，记录平台，责任方为用户时转为 Agent，显式指定的「外部」保持不变；不给则责任方不变 |
 | `submit <ID> "<完成了什么>" "<已跑的检查与未覆盖项>" [--artifact <路径>] [--platform <平台>]` | 进行中 → 待验收。`--artifact` 可重复 |
+| `accept <ID> --next-title <标题> [--next-status todo\|paused] [--next-owner 用户\|Agent\|外部] [--next-main M-NNN\|none]` | 验收并新建下一步。默认待开始，责任方为用户 |
 | `accept <ID> [--dialog]` | 验收通过并归档。终端里必须交互输入任务编号确认；菜单栏调用加 `--dialog`，弹系统确认框 |
 | `reject <ID> "<原因>"` 或 `reject <ID> --dialog` | 打回，任务回到「进行中」并交给 Agent；`--dialog` 弹窗填原因（菜单栏调用） |
 | `pause <ID> "<原因>" "<恢复条件>"` | 暂停并归档到 `archive/paused/` |
@@ -145,11 +171,14 @@ deny_roots = []
 ```text
 <data_dir>/
 ├── .lock           # 写操作用的目录级排他锁
-├── counter.txt     # 编号提示文件
+├── counter.txt     # 任务编号
+├── main_counter.txt # 独立主线编号
+├── mains/          # 进行中的主线 M-NNN.md
 ├── tasks/          # 活跃任务，每个任务一个 Markdown 文件
 └── archive/
     ├── done/       # 已验收通过或已作废
-    └── paused/     # 已暂停
+    ├── paused/     # 已暂停
+    └── mains/      # 已完结主线
 ```
 
 ## 原生 Mac App（macOS，可选）
@@ -160,6 +189,8 @@ deny_roots = []
 bash macos/build.sh --install-cli
 open -a AgentBoard
 ```
+
+主窗口和 Popover 的 `···` 菜单都能切换「顶栏显示『待开始』计数」。默认仅有待开始卡时，系统菜单栏显示灰色「看板 0」，打开 App 仍可见待开始数量。主线和已暂停卡始终不计数。
 
 构建、测试、签名与 SwiftBar 切换详见 [macos/README.md](macos/README.md)。App 内置的 `app-api` 子命令通过 Go 构建标签 `//go:build appapi` 隔离，公共 CLI/MCP 二进制默认不包含它。
 
@@ -215,7 +246,7 @@ Agent 通过本地 MCP 服务（stdio）读写任务。按你的 MCP 客户端�
 
 | 模式 | 适用 | 行为 |
 |---|---|---|
-| `mcp --zone <分区>` | 客户端支持按工作区配置 MCP | 整个进程锁定一个分区。`task_list` 可不传 `cwd`，另两个工具必须传 |
+| `mcp --zone <分区>` | 客户端支持按工作区配置 MCP | 整个进程锁定一个分区。`task_list` 和 `task_get` 可省略 `cwd`，写操作必须传 |
 | `mcp --auto-zone` | 客户端只有一份全局 MCP 配置 | 每次调用都必须传 `cwd`，由它确定本次读写的分区。客户端声明了工作区根目录时，`cwd` 还必须落在根目录内；客户端不应答或查询失败时，退回只按入参 `cwd` 定区，分区这条硬边界不受影响 |
 
 两种模式都是 **fail-closed**：`cwd` 缺失、落不进任何分区、同时命中多个分区，或者路径经符号链接越出分区，一律拒绝。
@@ -225,15 +256,18 @@ Agent 通过本地 MCP 服务（stdio）读写任务。按你的 MCP 客户端�
 | 工具 | 必填 | 可选 | 作用 |
 |---|---|---|---|
 | `task_list` | `cwd`（固定分区下可省略） | `status` `owner` | 列出当前分区的活跃任务，返回 `id`、`status`、`progress`、`checklist`、`artifacts`、`sha256` 等 |
-| `task_upsert` | `cwd` | `task_id` `expected_sha256` `platform` `title` `next_step` `check_items` `add_artifacts` `checklist` `cross_session` `needs_review` `force_new` `note` | 登记开工或上报进度；`task_id` 留空表示新建 |
+| `task_upsert` | `cwd` | `task_id` `expected_sha256` `platform` `title` `next_step` `check_items` `add_artifacts` `checklist` `cross_session` `needs_review` `force_new` `note` `main_id` | 登记开工或上报进度；`task_id` 留空表示新建 |
 | `task_submit_review` | `cwd` `task_id` `summary` `verification` | `platform` `artifacts` | 提交人工验收，任务转为「待验收」并交还用户；`platform` 省略时沿用登记开工时的平台 |
 | `task_get` | `task_id`（auto-zone 下另有 `cwd`） | 无 | 只读查询单个任务的完整详情：活跃、已暂停或已归档均可查，含目标、验收记录与最终结论（验收通过/已作废）；越区或不存在的编号一律 `TASK_NOT_FOUND` |
 
+- `task_list` 的 `main_lines` 只列当前分区推进中的主线，包含编号、标题和默认目录。`task_list` 和 `task_get` 按需返回 `main_id` 与 `main_title`。`task_get` 还能查到接力来源 `from_task_id`。
+- `task_upsert` 可在新建时指定 `main_id`，也可为未归属的活跃卡补绑。省略或留空保留原绑定，同值重复提交无副作用。改绑和解绑由人操作。异区、损坏或已完结的目标统一返回 `MAIN_NOT_FOUND`。
+- `SessionStart` 优先显示活跃任务。有余量时再提示最多两条相关主线，摘要最多 400 字。验收接力后，通知里会带上新卡编号。
 - **建卡门槛**：`task_id` 留空时，必须 `cross_session` 或 `needs_review` 为 `true`，否则返回 `{"action": "skipped", "reason": "一次性会话内小事不建卡"}`。同一项目目录已有活跃任务时默认也返回 `skipped` 并附候选列表防重复；确认属于另一项独立并行任务时可传 `force_new: true` 放行建新卡。
 - **防并发覆写**：`expected_sha256` 传 `task_list` 返回的 `sha256`，任务被改过就拒绝写入（`STALE_SHA256`）。
 - **只在新建时生效的字段**：`title` 只在新建时使用，上报进度不改标题；`check_items` 只用于更新已有任务，新建时传入会被拒绝（`INVALID_ARGUMENTS`）。
 - **产物路径**：相对项目目录或绝对路径都可以，文件必须已存在且位于项目目录内。
-- **幂等追加**：对已是「待验收」的任务重复调用 `task_submit_review`，只追加新的产物与验证说明。
+- **原卡补交**。对已是「待验收」的任务重复调用 `task_submit_review`，会刷新摘要、合并去重产物并追加验证记录。返工时沿用原卡，标题引用同目录待验收卡编号时，即使传入 `force_new: true` 也会跳过建卡。
 - **防降级**：对「待验收」的任务调用 `task_upsert` 返回 `ALREADY_PENDING_REVIEW`。
 - **只读回查**：`task_get` 无任何副作用；已归档与已暂停任务的 `sha256` 为空，不可用于写回。
 
@@ -257,20 +291,25 @@ Agent 经 MCP 开工必须带 `platform`；人不带平台开工表示自己或�
 
 ## 设计边界
 
-- **MCP 不提供结项、打回、暂停、作废**，这些只能在人的终端看板或菜单栏确认框里做。这是一道工作流闸门，不是操作系统级沙箱：拥有完整 Shell 权限的 Agent 理论上仍能改数据文件，改动会改变文件指纹，之后带旧 `expected_sha256` 的调用会被拒绝。
+- **MCP 不提供结项、打回、暂停、作废**，这些操作由人通过原生 App、命令行等入口完成。这是一道工作流闸门，不是操作系统级沙箱：拥有完整 Shell 权限的 Agent 理论上仍能改数据文件，改动会改变文件指纹，之后带旧 `expected_sha256` 的调用会被拒绝。
 - **`accept` 不带 `--dialog` 时拒绝非交互终端**并要求输入任务编号；菜单栏入口带 `--dialog`，改弹 macOS 系统确认框，同样要人点确认。两者都防止脚本批量误批和手滑。
-- **并发安全**：编号在目录锁内按「编号文件与现有任务的最大值加一」分配；写入走临时文件加原子重命名；归档先写目标并校验，再删源文件。归档或恢复若在两步之间崩溃，会短暂留下同编号的两份文件，之后的写入与重试会自动收敛到最新的一份（编号不回收）。
+- **并发安全**：编号在目录锁内按「编号文件与现有任务的最大值加一」分配；写入走临时文件加原子重命名；归档先写目标并校验，再删源文件。普通归档或恢复中断时可能留下两份同编号的文件，后续写入与重试可清理残留。验收接力还会创建新卡。若提示 `ARCHIVE_CONFLICT`，请先核对源卡、归档和带相同 `from_task_id` 的下一步卡，避免重复建卡。
 - 本工具独立运行，不读写也不同步任何其他看板或工作台文件。
 
 ## 测试
 
 ```sh
-go test ./... -race
+gofmt -l .
+go vet ./...
+go vet -tags appapi ./...
+go test ./... -count=1 -race
+go test -tags appapi ./... -count=1 -race
+bash macos/Tests/run_tests.sh
 ```
 
 测试全部使用合成数据和临时目录，不碰真实剪贴板、不弹应用、不联网，也不读写真实的数据目录。
 
-仓库里的自动化测试（13 个含测试的包、186 个顶层测试函数，默认构建与 `-tags appapi` 双 `-race` 通过；另有 `macos/Tests/run_tests.sh` 覆盖纯 Swift 逻辑与 `EngineClient` 进程生命周期）覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成、`app-api` 13 个操作与隔离边界，以及一键接入（非破坏性 JSON/TOML 编辑、Helper 路径拦截、并发修改检测、干净卸载）与 Hook 感知（分区 fail-closed 静默、跨区不投递、路径前缀陷阱、游标防重投递、口令打回与损坏状态静默容错）。全部测试用临时目录与显式注入的主目录，不读写真实客户端配置。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
+自动化测试覆盖主线生命周期、同源接力防重、写入失败和删源失败、真实协议脱敏夹具、旧快照解码、文件监听与角标规则，也覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成、`app-api` 19 个操作与隔离边界，以及 v1.3 的一键接入（非破坏性 JSON/TOML 编辑、Helper 路径拦截、并发修改检测、干净卸载）与 Hook 感知（分区 fail-closed 静默、跨区不投递、路径前缀陷阱、游标防重投递、口令打回与损坏状态静默容错）。全部测试用临时目录与显式注入的主目录，不读写真实客户端配置。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
 
 下面几项是开发 M1 时在 macOS（Apple Silicon）上做的一次性人工验收，**脚本不在仓库里，记录不能从仓库复跑**：
 - 用临时脚本在伪终端里运行真实二进制，41 项检查通过：`accept` 的终端判定与编号确认、宽窄两种看板的渲染与按键、帮助、中文加空格路径的打回原因输入、验收与打回落盘。
@@ -285,7 +324,7 @@ go test ./... -race
 - Linux 下的打开与剪贴板调用未经实测。
 - 终端看板（TUI）里只能浏览、验收与打回；新建、编辑、开工、提交待验收用命令行或原生 Mac App。
 - 打开产物时的软链与分区校验和打开动作之间存在固有窗口（校验后文件被换成本地单机威胁模型可接受）。
-- 菜单栏依赖 SwiftBar；刷新是尽力而为，写盘永远不等刷新。
+- 轻量菜单栏插件依赖 SwiftBar。独立 Mac App 通过文件事件自动刷新。
 - 菜单栏的 `--dialog` 与终端里输入任务编号是同一道人工确认闸门，不是沙箱。
 - Codex 首次启用新 Hook 需在会话里运行 `/hooks` 信任；ZCode 需确保 `~/.zcode/cli/config.json` 中 `hooks.enabled` 为 `true`（首次 `enable` 自动写入，不覆盖显式设过的 `false`）。
 - Hook 感知依赖各客户端对 `SessionStart` / `UserPromptSubmit` / `PreInvocation` 的 Hook 协议；客户端升级改协议时以实测为准。
@@ -303,7 +342,7 @@ agentboard/
 │   ├── mcp/               # stdio JSON-RPC 2.0 与四个工具
 │   ├── tui/               # 四列终端看板
 │   ├── bar/               # SwiftBar 菜单栏插件文本
-│   ├── appapi/            # 原生 Mac App 用的短命 JSON 协议层（13 个操作）
+│   ├── appapi/            # 原生 Mac App 用的短命 JSON 协议层（19 个操作）
 │   ├── setup/             # enable/disable/status：4 平台探测与非破坏性配置托管
 │   ├── events/            # events.jsonl 事件信箱与会话游标
 │   ├── hook/              # Hook 感知入口：分区 fail-closed、摘要、通知投递与口令打回

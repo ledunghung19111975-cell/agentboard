@@ -19,6 +19,22 @@ final class BoardStore: ObservableObject {
     @Published private(set) var archivedError: AppError?
     private var archivedRequestSerial = 0
 
+    @Published var showTodoInBadge = UserDefaults.standard.bool(forKey: "menubarShowsTodoCount") {
+        didSet {
+            UserDefaults.standard.set(showTodoInBadge, forKey: "menubarShowsTodoCount")
+            onStateChange?()
+        }
+    }
+    @Published private(set) var inspectedTimeline: MainLineTimeline?
+    @Published private(set) var isLoadingTimeline = false
+    @Published private(set) var timelineError: AppError?
+    private var timelineRequestSerial = 0
+
+    var mainLines: [MainLineSummary] { snapshot?.mainLines ?? [] }
+    func availableMains(in zone: String) -> [MainLineInfo] {
+        mainLines.map(\.info).filter { $0.isActive && $0.zone == zone }
+    }
+
     private let engine: EngineClient
     private var gate = SnapshotGate()
     private var noticeDismissTask: Task<Void, Never>?
@@ -76,7 +92,7 @@ final class BoardStore: ObservableObject {
     /// 单飞刷新：在飞的旧快照若在写操作或更新快照之后才返回，会被版本门丢弃。
     func refresh(source: String = "manual") {
         log("refresh:\(source)")
-        guard let startVersion = gate.beginSnapshot() else { return }
+        guard let startVersion = gate.beginSnapshot(isMutating: isBusy) else { return }
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -85,7 +101,7 @@ final class BoardStore: ObservableObject {
                 if verdict.apply {
                     self.snapshot = snap
                     self.loadError = nil
-                    let badge = BoardLogic.badge(snapshot: snap, error: nil)
+                    let badge = BoardLogic.badge(snapshot: snap, error: nil, showTodoInBadge: self.showTodoInBadge)
                     self.log("state:\(badge.text)")
                     self.onSnapshot?(snap)
                     self.onStateChange?()
@@ -124,7 +140,7 @@ final class BoardStore: ObservableObject {
             guard let self else { return }
             do {
                 let value = try await self.engine.request(op: op, params: params, as: T.self)
-                // 写成功后再次推进版本号，作废写盘期间才发起并可能读到旧状态的在飞快照。
+                // 标记写入完成，先交付结果（含接力选中），然后刷新。
                 self.gate.noteMutation()
                 self.isBusy = false
                 onSuccess(value)
@@ -187,10 +203,10 @@ final class BoardStore: ObservableObject {
     }
 
     func createTask(title: String, projectDir: String, zone: String, goal: String, owner: String, platform: String,
-                    next: String, checklist: [String], autoCopyBrief: Bool, completion: @escaping (Bool, String?) -> Void) {
+                    next: String, checklist: [String], mainId: String, autoCopyBrief: Bool, completion: @escaping (Bool, String?) -> Void) {
         let params: [String: Any] = [
             "title": title, "project_dir": projectDir, "zone": zone, "goal": goal,
-            "owner": owner, "platform": platform, "next": next, "checklist": checklist,
+            "owner": owner, "platform": platform, "next": next, "checklist": checklist, "main_id": mainId,
         ]
         performMutation("create", params: params, as: TaskItem.self, onSuccess: { [weak self] task in
             guard let self else { return }
@@ -227,13 +243,74 @@ final class BoardStore: ObservableObject {
         }, onFailure: { _ in completion?(false) })
     }
 
-    func accept(task: TaskItem, confirmId: String, completion: ((Bool) -> Void)? = nil) {
-        let params: [String: Any] = ["id": task.id, "expected_sha256": task.sha256, "confirm_id": confirmId]
-        performMutation("accept", params: params, as: SimpleResult.self, onSuccess: { [weak self] result in
-            self?.setNotice("已验收通过 \(result.id)")
-            self?.onStateChange?()
-            completion?(true)
-        }, onFailure: { _ in completion?(false) })
+    func acceptTask(id: String, sha: String, followUp: FollowUpDraft,
+                    onOutcome: @escaping (AcceptOutcome) -> Void) {
+        guard followUp.valid else { return }
+        var params: [String: Any] = ["id": id, "expected_sha256": sha, "confirm_id": id]
+        if let follow = followUp.parameters { params["follow_up"] = follow }
+        performMutation("accept", params: params, as: AcceptOutcome.self, onSuccess: { [weak self] result in
+            guard let self else { return }
+            var text = "已验收归档 \(result.id)"
+            if let next = result.spawned {
+                text += " → 已创建 \(next.id)（\(next.status)）"
+                if result.inheritedMainDropped { text += "，原主线已完结或缺失，已转独立卡" }
+                if next.status == BoardStatus.todo && followUp.copyBrief {
+                    self.copyToPasteboard(next.brief)
+                    text += "，任务书已复制"
+                }
+            }
+            self.setNotice(text)
+            self.onStateChange?()
+            onOutcome(result)
+        })
+    }
+
+    func setTaskMain(id: String, sha: String, mainId: String) {
+        let params = ["id": id, "expected_sha256": sha, "main_id": mainId]
+        performMutation("set_main", params: params, as: TaskItem.self, onSuccess: { [weak self] item in
+            self?.setNotice(item.mainId.isEmpty ? "已解除主线绑定" : "已挂载到 \(item.mainId)")
+        })
+    }
+
+    func loadMainTimeline(id: String) {
+        timelineRequestSerial += 1
+        let serial = timelineRequestSerial
+        if inspectedTimeline?.main.id != id { inspectedTimeline = nil }
+        isLoadingTimeline = true
+        timelineError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer { if serial == self.timelineRequestSerial { self.isLoadingTimeline = false } }
+            do {
+                let value = try await self.engine.request(op: "main_timeline", params: ["id": id], as: MainLineTimeline.self)
+                guard serial == self.timelineRequestSerial else { return }
+                self.inspectedTimeline = value
+            } catch {
+                guard serial == self.timelineRequestSerial else { return }
+                self.inspectedTimeline = nil
+                self.timelineError = (error as? AppError) ?? AppError(code: "INTERNAL", message: error.localizedDescription, hint: nil)
+            }
+        }
+    }
+
+    func createMain(title: String, goal: String, dir: String, zone: String, completion: @escaping (MainLineInfo) -> Void) {
+        performMutation("main_create", params: ["title": title, "goal": goal, "project_dir": dir, "zone": zone],
+                        as: MainLineInfo.self, onSuccess: completion)
+    }
+
+    func editMain(_ main: MainLineInfo, title: String, goal: String, completion: @escaping (MainLineInfo) -> Void) {
+        performMutation("main_edit", params: ["id": main.id, "expected_sha256": main.sha256, "title": title, "goal": goal],
+                        as: MainLineInfo.self, onSuccess: completion)
+    }
+
+    func finishMain(_ main: MainLineInfo) {
+        performMutation("main_finish", params: ["id": main.id, "expected_sha256": main.sha256],
+                        as: MainLineInfo.self, onSuccess: { [weak self] in self?.setNotice("已完结 \($0.id)，子卡保留原状态") })
+    }
+
+    func reopenMain(_ main: MainLineInfo) {
+        performMutation("main_reopen", params: ["id": main.id, "expected_sha256": main.sha256],
+                        as: MainLineInfo.self, onSuccess: { [weak self] in self?.setNotice("已重新激活 \($0.id)") })
     }
 
     func reject(task: TaskItem, reason: String, copyBrief: Bool, completion: ((Bool) -> Void)? = nil) {
@@ -408,6 +485,16 @@ final class BoardStore: ObservableObject {
         } else {
             actionError = AppError(code: "OPEN_FAILED", message: "数据目录尚不存在：\(url.path)", hint: nil)
         }
+    }
+
+    func revealDirectory(_ path: String) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            actionError = AppError(code: "OPEN_FAILED", message: "目录不存在：\(path)", hint: nil)
+            return
+        }
+        // 项目路径也可能是应用包。定位时只让访达选中它。
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     func openDirectory(_ path: String) {

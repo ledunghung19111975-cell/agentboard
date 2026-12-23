@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // 纯逻辑：顶栏 5 态、Popover 三组、主窗口四列、筛选搜索、FSEvent 白名单与快照版本门。
@@ -35,9 +36,13 @@ struct KanbanColumn: Equatable {
     let tasks: [TaskItem]
 }
 
+enum MainFilter: Equatable {
+    case all, unassigned, main(String)
+}
+
 enum BoardLogic {
     /// 顶栏 5 态：有待验收（橙）→ 进行中 → 待开始 → 空看板（灰）→ 看板异常（红）。
-    static func badge(snapshot: Snapshot?, error: AppError?) -> BadgeState {
+    static func badge(snapshot: Snapshot?, error: AppError?, showTodoInBadge: Bool = false) -> BadgeState {
         if error != nil {
             return BadgeState(text: "看板异常", color: .red, isError: true)
         }
@@ -54,7 +59,7 @@ enum BoardLogic {
         if doing > 0 {
             return BadgeState(text: "进行中 \(doing)", color: .normal, isError: false)
         }
-        if todo > 0 {
+        if showTodoInBadge && todo > 0 {
             return BadgeState(text: "待开始 \(todo)", color: .normal, isError: false)
         }
         return BadgeState(text: "看板 0", color: .gray, isError: false)
@@ -81,13 +86,18 @@ enum BoardLogic {
     }
 
     /// 按分区、责任方、关键词筛选；关键词匹配编号、标题、目标、平台、下一步（不区分大小写）。
-    static func filter(_ tasks: [TaskItem], zone: String = "", owner: String = "", query: String = "") -> [TaskItem] {
+    static func filter(_ tasks: [TaskItem], zone: String = "", owner: String = "", mainFilter: MainFilter = .all, query: String = "") -> [TaskItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return tasks.filter { t in
             if !zone.isEmpty && t.zone != zone { return false }
             if !owner.isEmpty && t.owner != owner { return false }
+            switch mainFilter {
+            case .all: break
+            case .unassigned: if !t.mainId.isEmpty { return false }
+            case .main(let id): if t.mainId != id { return false }
+            }
             if !q.isEmpty {
-                let haystack = [t.id, t.title, t.goal, t.platform, t.next].joined(separator: "\n").lowercased()
+                let haystack = [t.id, t.title, t.goal, t.platform, t.next, t.mainId, t.mainTitle].joined(separator: "\n").lowercased()
                 if !haystack.contains(q) { return false }
             }
             return true
@@ -102,26 +112,60 @@ enum BoardLogic {
     }
 }
 
-/// FSEvent 白名单：只放行 dataDir 下的 tasks/T-*.md 与 archive/{done,paused}/T-*.md，以及 config 文件本身。
-/// .lock、.tmp、counter.txt 一律忽略，避免写盘触发自身死循环。
+/// 点击点和窗口矩形均使用屏幕坐标。状态栏按钮自己处理开关，避免一次点击先关后开。
+struct PopoverDismissPolicy {
+    private var menuDepth = 0
+    private var resignedDuringMenu = false
+    var isMenuTracking: Bool { menuDepth > 0 }
+
+    static func shouldDismissOnClick(clickPoint: CGPoint, popoverFrames: [CGRect],
+                                     statusButtonFrame: CGRect?, isMenuTracking: Bool) -> Bool {
+        guard !isMenuTracking, statusButtonFrame?.contains(clickPoint) != true else { return false }
+        return !popoverFrames.contains { $0.contains(clickPoint) }
+    }
+
+    static func shouldDismissOnResignActive(isShown: Bool, isMenuTracking: Bool) -> Bool {
+        isShown && !isMenuTracking
+    }
+
+    mutating func beginMenuTracking() {
+        menuDepth += 1
+    }
+
+    mutating func didResignActive(isShown: Bool) -> Bool {
+        resignedDuringMenu = isShown && isMenuTracking
+        return Self.shouldDismissOnResignActive(isShown: isShown, isMenuTracking: isMenuTracking)
+    }
+
+    /// 切走应用时，失活通知可能早于菜单结束。等最后一层菜单结束再确认应用仍未激活。
+    mutating func endMenuTracking(isShown: Bool, isAppActive: Bool) -> Bool {
+        guard isMenuTracking else { return false }
+        menuDepth -= 1
+        guard !isMenuTracking else { return false }
+        defer { resignedDuringMenu = false }
+        return resignedDuringMenu && isShown && !isAppActive
+    }
+}
+
+/// 与 Go 的 ValidID / ValidMainID 一致。只归一化重复斜杠，不折叠额外目录。
 enum WatchFilter {
     static func isRelevant(path: String, dataDir: String, configPath: String) -> Bool {
-        if !configPath.isEmpty && path == configPath { return true }
-        let base = dataDir.hasSuffix("/") ? dataDir : dataDir + "/"
-        guard !dataDir.isEmpty, path.hasPrefix(base) else { return false }
-        let rel = String(path.dropFirst(base.count))
-        let parts = rel.split(separator: "/", omittingEmptySubsequences: false)
-        func isTaskFile(_ s: Substring) -> Bool {
-            let str = String(s)
-            return str.hasPrefix("T-") && str.hasSuffix(".md") && str.count > 5
+        guard path.hasPrefix("/") else { return false }
+        let full = path.split(separator: "/")
+        if configPath.hasPrefix("/"), full == configPath.split(separator: "/") { return true }
+        let base = dataDir.split(separator: "/")
+        guard dataDir.hasPrefix("/"), full.starts(with: base), let name = full.last else { return false }
+        let dirs = full.dropFirst(base.count).dropLast()
+        let prefix: String
+        switch dirs.joined(separator: "/") {
+        case "tasks", "archive/paused", "archive/done": prefix = "T-"
+        case "mains", "archive/mains": prefix = "M-"
+        default: return false
         }
-        if parts.count == 2, parts[0] == "tasks" {
-            return isTaskFile(parts[1])
-        }
-        if parts.count == 3, parts[0] == "archive", (parts[1] == "done" || parts[1] == "paused") {
-            return isTaskFile(parts[2])
-        }
-        return false
+        guard name.hasPrefix(prefix), name.hasSuffix(".md") else { return false }
+        let digits = name.dropFirst(2).dropLast(3)
+        return digits.count >= 3 && (digits.count == 3 || digits.first != "0") &&
+            digits.utf8.allSatisfy { (48...57).contains($0) } && (Int(digits) ?? 0) > 0
     }
 }
 
@@ -132,7 +176,9 @@ struct SnapshotGate {
     private(set) var pendingReload = false
 
     /// 开始一次快照；若已有快照在飞，合并为一次 pendingReload 并返回 nil。
-    mutating func beginSnapshot() -> UInt64? {
+    mutating func beginSnapshot(isMutating: Bool = false) -> UInt64? {
+        // 防止写盘后、响应返回前的快照抢先清除选中卡。写操作成功和失败都会主动刷新。
+        guard !isMutating else { return nil }
         if isLoading {
             pendingReload = true
             return nil

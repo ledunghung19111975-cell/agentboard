@@ -533,6 +533,65 @@ func TestScopeCreateGatesAndDedup(t *testing.T) {
 	})
 }
 
+func TestScopeCreateReviewReference(t *testing.T) {
+	e := setup(t)
+	s := e.b.Scope(e.zone("personal"), e.personal)
+	base := UpsertInput{Platform: "ZCode", Checklist: []string{"a", "b"}, NeedsReview: true, ForceNew: true}
+	createReview := func(scope *Scope, title string) string {
+		t.Helper()
+		in := base
+		in.Title = title
+		r, err := scope.Upsert(in)
+		if err != nil || r.Action != ActionCreated {
+			t.Fatalf("准备待验收任务失败：%+v %v", r, err)
+		}
+		if _, err := scope.SubmitReview(SubmitInput{TaskID: r.TaskID, Summary: "初稿", Verification: "已检查"}); err != nil {
+			t.Fatal(err)
+		}
+		return r.TaskID
+	}
+	original := createReview(s, "原任务")
+	createReview(s, "无关的待验收任务")
+	otherDir := createReview(e.b.Scope(e.zone("personal"), mkdir(t, e.personal, "子项目")), "子项目任务")
+	otherZone := createReview(e.b.Scope(e.zone("work"), e.work), "其他分区任务")
+	// 模拟分区配置调整后遗留的同路径旧卡，确保仅按目录过滤也无法通过此测试。
+	if err := e.b.update(otherZone, "", func(task *model.Task) error {
+		task.ProjectDir = e.personal
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.sha(original)
+	mutations := 0
+	e.b.SetOnMutate(func() { mutations++ })
+	for _, force := range []bool{false, true} {
+		in := base
+		in.ForceNew = force
+		in.Title = otherZone + "、" + otherDir + "，对" + strings.ToLower(original) + "返工，修正摘要"
+		r, err := s.Upsert(in)
+		if err != nil || r.Action != ActionSkipped || len(r.Candidates) != 1 ||
+			r.Candidates[0].TaskID != original || r.Candidates[0].Status != string(model.StatusReview) ||
+			!strings.Contains(r.Reason, "待验收") || !strings.Contains(r.Hint, "task_submit_review") {
+			t.Fatalf("force_new=%v 应只提示原待验收卡：%+v %v", force, r, err)
+		}
+	}
+	if mutations != 0 || e.sha(original) != before {
+		t.Fatal("拦截返工不应改写原卡或触发刷新")
+	}
+
+	for i, title := range []string{"独立并行任务", original + "0", "XT-001", "T-001a", "T-01", otherDir, otherZone, "与进行中的 T-005 并行"} {
+		in := base
+		in.Title = title
+		r, err := s.Upsert(in)
+		if err != nil || r.Action != ActionCreated || len(r.Candidates) != 0 || r.Hint != "" || r.Reason != "" {
+			t.Fatalf("标题 %q 应正常建卡且不透露其他任务：%+v %v", title, r, err)
+		}
+		if i == 0 && r.TaskID != "T-005" {
+			t.Fatalf("跳过返工不应占号，实际 %s", r.TaskID)
+		}
+	}
+}
+
 func TestScopeUpsert(t *testing.T) {
 	e := setup(t)
 	writeFile(t, filepath.Join(e.personal, "docs", "报告 最终.md"), "x")
@@ -597,7 +656,7 @@ func TestScopeUpsert(t *testing.T) {
 		}
 	})
 
-	t.Run("待验收后 MCP 不能再改", func(t *testing.T) {
+	t.Run("待验收后不能再勾选清单", func(t *testing.T) {
 		if _, err := s.SubmitReview(SubmitInput{TaskID: task.ID, Platform: "Codex", Summary: "完成", Verification: "跑了回归"}); err != nil {
 			t.Fatal(err)
 		}
@@ -678,6 +737,9 @@ func TestScopeSubmitReview(t *testing.T) {
 			t.Fatalf("重复提交应 appended：%+v %v", res, err)
 		}
 		got, _, _ := e.b.Get(id)
+		if res.Next != "验收：补了压测" || got.Next != res.Next || got.Owner != model.OwnerUser {
+			t.Errorf("回执与落盘均应更新摘要并保留用户责任方：%+v / %+v", res, got)
+		}
 		// 开工、提交、补充各一条。
 		if n := len(got.ReviewLog); n != 3 || !strings.Contains(got.LatestReviewNote(), "补充待验收] 补了压测") {
 			t.Errorf("应有开工、提交、补充三条，实际 %d 条：%v", n, got.ReviewLog)
@@ -940,7 +1002,7 @@ func TestOnMutateHook(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("开工后应触发 2 次，实际 %d", n)
 	}
-	// MCP 进度要在提交验收之前报：进了「待验收」就不许再改了。
+	// MCP 进度要在提交验收之前报，待验收只允许补交。
 	zone, err := e.b.Zone("personal")
 	if err != nil {
 		t.Fatal(err)

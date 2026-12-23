@@ -13,12 +13,12 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     private let loginItem: LoginItemManager
     private let filterState = KanbanFilterState()
     private var window: NSWindow?
-    private let onNewTask: () -> Void
+    private let onNewTask: (MainLineInfo?) -> Void
     private let onCopyMCPConfig: () -> Void
     var onWindowClosed: ((NSWindow) -> Void)?
 
     init(store: BoardStore, loginItem: LoginItemManager,
-         onNewTask: @escaping () -> Void, onCopyMCPConfig: @escaping () -> Void) {
+         onNewTask: @escaping (MainLineInfo?) -> Void, onCopyMCPConfig: @escaping () -> Void) {
         self.store = store
         self.loginItem = loginItem
         self.onNewTask = onNewTask
@@ -26,19 +26,21 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     }
 
     func show(selecting taskID: String? = nil) {
-        if let taskID {
-            filterState.selectedTaskID = taskID
-            // 从 Popover 点卡跳入时同步展开右侧详情，确保一眼看到选中任务。
-            filterState.inspectorVisible = true
-        }
+        if let taskID { selectTask(taskID) }
         if window == nil {
             let root = KanbanBoardView(
                 store: store,
-                filterState: filterState
+                filterState: filterState, onNewSubtask: onNewTask
             )
             let hosting = NSHostingController(rootView: root)
             // QuickLookWindow 接管 QLPreviewPanel 响应链：原生空格预览与程序化预览共用同一数据源。
             let w = QuickLookWindow(contentViewController: hosting)
+            w.handleInspectorEscape = { [weak self] in
+                guard let self, self.filterState.inspectorVisible, self.filterState.inspectorMode != .task,
+                      !self.filterState.isSearchFocused, !self.filterState.inlineFormActive else { return false }
+                self.filterState.exitInspector(store: self.store)
+                return true
+            }
             w.title = "AgentBoard"
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titleVisibility = .hidden
@@ -62,6 +64,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
             w.center()
             w.setFrameAutosaveName("AgentBoardMainWindow")
             window = w
+            filterState.narrowToolbar = w.frame.width < 1120
         }
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
@@ -70,8 +73,24 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
     }
 
     func selectTask(_ taskID: String) {
-        filterState.selectedTaskID = taskID
-        filterState.inspectorVisible = true
+        filterState.selectTask(taskID)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window else { return }
+        let narrow = window.frame.width < 1120
+        if filterState.narrowToolbar != narrow { filterState.narrowToolbar = narrow }
+    }
+
+    func toggleMainDrawer(forceShow: Bool) {
+        filterState.mainDrawerVisible = forceShow || !filterState.mainDrawerVisible
+    }
+
+    func didRefresh() {
+        if filterState.inspectorVisible, filterState.inspectorMode == .main,
+           let id = filterState.inspectedMainID {
+            store.loadMainTimeline(id: id)
+        }
     }
 
     /// 打开历史归档浏览器（⌘⇧A / 顶栏按钮）：确保主窗口可见后弹出 Sheet。
@@ -141,7 +160,11 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate 
                     store: store,
                     filterState: filterState,
                     loginItem: loginItem,
-                    onNewTask: onNewTask,
+                    onNewTask: { [weak self] in
+                        guard let self else { return }
+                        let selected = self.store.mainLines.first { self.filterState.mainFilter == .main($0.id) && $0.info.isActive }
+                        self.onNewTask(selected?.info)
+                    },
                     onCopyMCPConfig: onCopyMCPConfig
                 )
             )

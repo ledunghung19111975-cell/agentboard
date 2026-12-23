@@ -22,6 +22,8 @@ import (
 const usage = `agentboard <命令> [参数]
 
   new      建任务卡：--title --dir --check（2~5 条，可重复）
+           [--main M-NNN]
+  main     长期主线 new | ls | show | edit | finish | reopen
   ls       列出任务：--zone --status --owner --paused
   show     查看任务全文：<ID>
   brief    输出标准化任务书：<ID> [--copy 直接进剪贴板]
@@ -29,6 +31,7 @@ const usage = `agentboard <命令> [参数]
   start    开工：<ID> [--platform <平台>]，把待开始的任务推进到进行中
   submit   提交待验收：<ID> "<完成了什么>" "<已跑的检查与未覆盖项>" [--artifact <路径>]
   accept   验收通过并归档（终端里需输入任务编号确认；菜单栏用 --dialog）：<ID> [--dialog]
+           或 accept <ID> --next-title <标题> [--next-status todo|paused] [--next-owner 用户|Agent|外部] [--next-main M-NNN|none]
   reject   打回重做：<ID> "<原因>" 或 <ID> --dialog（弹窗填原因，菜单栏用）
   pause    暂停：<ID> "<原因>" "<恢复条件>"
   resume   恢复已暂停的任务：<ID>
@@ -49,6 +52,7 @@ const usage = `agentboard <命令> [参数]
 
 var commands = map[string]func(*cli, globalOpts, []string) error{
 	"new":     cmdNew,
+	"main":    cmdMain,
 	"ls":      cmdLS,
 	"show":    cmdShow,
 	"brief":   cmdBrief,
@@ -248,7 +252,8 @@ func resolveDataDir(raw string) (string, error) {
 }
 
 // printTask 输出任务全文，供 show 与验收确认前核对。
-func printTask(w io.Writer, t *model.Task) {
+func printTask(w io.Writer, e board.Entry) {
+	t := &e.Task
 	done, total := t.Progress()
 	fmt.Fprintf(w, "%s  %s\n", t.ID, t.Title)
 	fmt.Fprintf(w, "状态：%s · 责任方：%s", t.Status, t.Owner)
@@ -257,6 +262,16 @@ func printTask(w io.Writer, t *model.Task) {
 	}
 	fmt.Fprintf(w, " · 进度：%d/%d\n", done, total)
 	fmt.Fprintf(w, "项目目录：%s（分区 %s）\n", t.ProjectDir, t.Zone)
+	if t.MainID != "" {
+		fmt.Fprintf(w, "所属主线：%s", t.MainID)
+		if e.MainTitle != "" {
+			fmt.Fprintf(w, " · %s", e.MainTitle)
+		}
+		fmt.Fprintln(w)
+	}
+	if t.FromTaskID != "" {
+		fmt.Fprintln(w, "接力来源："+t.FromTaskID)
+	}
 	if t.Next != "" {
 		fmt.Fprintf(w, "下一步：%s\n", t.Next)
 	}

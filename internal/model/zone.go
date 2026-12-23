@@ -174,6 +174,68 @@ func LexicalPath(abs string) string {
 	}
 }
 
+// CheckLexicalPath 在唯一真实分区确定后复核软链。除最深字面位置外，还要检查
+// 每一次跳转前的路径，防止内层软链掩盖外层禁区。未命中分区的系统别名仍可用。
+func (zs Zones) CheckLexicalPath(abs, resolved string, zone *Zone) error {
+	if abs == resolved {
+		return nil
+	}
+	check := func(path string) error {
+		for _, z := range zs {
+			if WithinAny(z.DenyRoots, path) {
+				return E(CodeZoneDenied, "软链位于禁止范围内")
+			}
+		}
+		other, err := zs.MatchLexical(path)
+		if err != nil {
+			return err
+		}
+		if other != nil && other.Name != zone.Name {
+			return E(CodeZoneDenied, "不允许通过符号链接跨区选择项目目录")
+		}
+		return nil
+	}
+	if err := check(LexicalPath(abs)); err != nil {
+		return err
+	}
+	// 从根开始展开第一个软链，再用它的目标与剩余路径重新核验。
+	for hops := 0; abs != resolved; hops++ {
+		if hops >= 255 {
+			return E(CodeZoneDenied, "软链跳转过多")
+		}
+		if err := check(abs); err != nil {
+			return err
+		}
+		parts := strings.Split(strings.TrimPrefix(abs, "/"), "/")
+		cur := "/"
+		found := false
+		for i, part := range parts {
+			cur = filepath.Join(cur, part)
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return E(CodeZoneDenied, "无法复核软链路径")
+			}
+			if fi.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			next, err := os.Readlink(cur)
+			if err != nil {
+				return E(CodeZoneDenied, "无法复核软链目标")
+			}
+			if !filepath.IsAbs(next) {
+				next = filepath.Join(filepath.Dir(cur), next)
+			}
+			abs = filepath.Join(next, filepath.Join(parts[i+1:]...))
+			found = true
+			break
+		}
+		if !found {
+			return E(CodeZoneDenied, "软链路径在校验中发生变化")
+		}
+	}
+	return nil
+}
+
 // NormalizeArtifact 把绝对或相对 projectDir 的产物路径规范为相对 projectDir 的路径。
 // 产物必须真实存在，解析符号链接后仍在 projectDir 内，并通过分区沙箱。
 func NormalizeArtifact(projectDir, raw string, z *Zone) (string, error) {

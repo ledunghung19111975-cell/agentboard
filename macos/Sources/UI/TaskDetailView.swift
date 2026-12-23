@@ -34,6 +34,7 @@ final class DetailActionDraft: ObservableObject {
     @Published var submitVerification: String = ""
     @Published var submitArtifacts: [String] = []
 
+    @Published var followUp = FollowUpDraft()
     @Published var rejectReason: String = ""
     @Published var copyAfterReject: Bool = true
 
@@ -59,6 +60,7 @@ final class DetailActionDraft: ObservableObject {
             cancel()
             return
         }
+        followUp = FollowUpDraft()
         activeForm = form
     }
 
@@ -103,6 +105,7 @@ final class DetailActionDraft: ObservableObject {
 
     func cancel() {
         activeForm = .none
+        followUp = FollowUpDraft()
         startPlatform = ""
         startNext = ""
         submitPlatform = ""
@@ -188,6 +191,9 @@ struct TaskDetailView: View {
         .onDisappear { onInlineFormActiveChange(false) }
         .onChange(of: task.id) { _, newID in draft.bind(to: newID) }
         .onChange(of: task.status) { _, _ in draft.cancel() }
+        .onChange(of: task.sha256) { _, _ in
+            if draft.activeForm == .accept { draft.cancel() }
+        }
         .onChange(of: draft.activeForm) { _, form in
             onInlineFormActiveChange(form != .none)
         }
@@ -196,7 +202,7 @@ struct TaskDetailView: View {
         }
         .onExitCommand {
             // 详情可见、无内联表单时按 Esc 收起右侧 Inspector；表单开着时优先关表单。
-            guard draft.activeForm == .none else { return }
+            guard draft.activeForm == .none else { draft.cancel(); return }
             onCloseInspector()
         }
     }
@@ -451,24 +457,30 @@ struct TaskDetailView: View {
 
         case .accept:
             VStack(alignment: .leading, spacing: 8) {
-                Text("确认验收通过 \(task.id)「\(task.title)」？任务将归档到 archive/done，编号不回收。")
+                Text("验收通过后，\(task.id) 将归档，编号不回收。")
                     .font(.system(size: 11))
-                    .foregroundColor(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
+                FollowUpFields(draft: $draft.followUp, task: task, mains: store.availableMains(in: task.zone))
                 HStack {
                     Spacer()
-                    Button("取消") { draft.cancel() }.disabled(store.isBusy)
-                    mainSubmitButton("确认验收通过", tint: Theme.accentPrimary) {
+                    Button("取消") { draft.cancel() }
+                    mainSubmitButton(draft.followUp.enabled ? "通过并创建下一步" : "确认通过并归档", tint: Theme.accentSuccess) {
                         let reqID = task.id
-                        store.accept(task: task, confirmId: reqID) { ok in
-                            if ok && draft.boundTaskID == reqID {
-                                draft.cancel()
+                        store.acceptTask(id: reqID, sha: task.sha256, followUp: draft.followUp) { result in
+                            guard draft.boundTaskID == reqID, filterState?.selectedTaskID == reqID,
+                                  filterState?.inspectorMode == .task else { return }
+                            draft.cancel()
+                            if let next = result.spawned {
+                                filterState?.selectTask(next.id)
+                            } else {
                                 onTaskArchived()
                             }
                         }
                     }
+                    .disabled(!draft.followUp.valid)
                 }
             }
+            .disabled(store.isBusy)
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.accentReviewSoft))
             .onExitCommand { draft.cancel() }
@@ -683,8 +695,38 @@ struct TaskDetailView: View {
 
     // MARK: - 基础元信息（紧凑双列对齐）
 
+    private func setMain(_ id: String) {
+        guard id != task.mainId else { return }
+        store.setTaskMain(id: task.id, sha: task.sha256, mainId: id)
+    }
+
     private var metaSection: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if isEditableTask {
+                HStack {
+                    metaLabel("主线")
+                    Menu {
+                        Button("独立卡（解除绑定）") { setMain("") }
+                        ForEach(store.availableMains(in: task.zone)) { main in
+                            Button("\(main.id) · \(main.title)") { setMain(main.id) }
+                        }
+                    } label: {
+                        Text(task.mainId.isEmpty ? "未归属" : "\(task.mainId) · \(task.mainTitle)")
+                            .lineLimit(1)
+                    }
+                    .disabled(store.isBusy || draft.activeForm != .none)
+                    if !task.mainTitle.isEmpty {
+                        Button("阶段链") { filterState?.inspectMain(task.mainId, store: store) }
+                            .buttonStyle(.link).fixedSize()
+                    }
+                }
+                .font(.caption)
+            } else if !task.mainId.isEmpty {
+                Text("所属主线：\(task.mainId) · \(task.mainTitle)").font(.caption).foregroundColor(Theme.textSecondary)
+            }
+            if !task.fromTaskId.isEmpty {
+                Text("接力来源：\(task.fromTaskId)").font(.caption).foregroundColor(Theme.textSecondary)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 metaLabel("分区")
                 Text(task.zone)

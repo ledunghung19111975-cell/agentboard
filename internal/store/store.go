@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,41 +32,16 @@ const (
 	lockTimeout = 5 * time.Second
 )
 
-var (
-	fileRe = regexp.MustCompile(`^T-([0-9]+)\.md$`)
-	numRe  = regexp.MustCompile(`^[0-9]+$`)
-)
-
-// fileNum 返回任务文件名里的编号；不是任务文件时返回 false。
 func fileNum(name string) (int, bool) {
-	m := fileRe.FindStringSubmatch(name)
-	if m == nil {
+	if !strings.HasSuffix(name, ".md") {
 		return 0, false
 	}
-	n, err := strconv.Atoi(m[1])
-	return n, err == nil
+	return model.IDNumber(strings.TrimSuffix(name, ".md"))
 }
 
-// IDNumber 返回任务编号里的数字，用于排序；不是任务编号时返回 false。
-func IDNumber(id string) (int, bool) {
-	return fileNum(id + ".md")
-}
-
-// CanonicalID 把人输入的编号写法（T-1、t1、001）规范为 T-001；编号从 1 起。
-func CanonicalID(id string) (string, error) {
-	s := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(id)), "T"), "-")
-	n, err := strconv.Atoi(s)
-	if !numRe.MatchString(s) || err != nil || n < 1 {
-		return "", model.E(model.CodeInvalidField, "任务编号格式应为 T-001，现为「%s」", id)
-	}
-	return fmt.Sprintf("T-%03d", n), nil
-}
-
-// ValidID 报告 id 是否已是规范的任务编号（T- 加至少三位数字，不多补零，从 1 起）。
-func ValidID(id string) bool {
-	n, ok := fileNum(id + ".md")
-	return ok && n >= 1 && fmt.Sprintf("T-%03d", n) == id
-}
+func IDNumber(id string) (int, bool)        { return model.IDNumber(id) }
+func CanonicalID(id string) (string, error) { return model.CanonicalID(id) }
+func ValidID(id string) bool                { return model.ValidID(id) }
 
 // SHA256Hex 返回 data 的 sha256 十六进制摘要，即任务指纹。
 func SHA256Hex(data []byte) string {
@@ -82,7 +56,7 @@ type Store struct {
 
 // Open 创建数据目录结构。dataDir 须是规范化后的绝对路径。
 func Open(dataDir string) (*Store, error) {
-	for _, sub := range []string{"", DirTasks, DirArchiveDone, DirArchivePaused} {
+	for _, sub := range []string{"", DirTasks, DirArchiveDone, DirArchivePaused, DirMains, DirArchiveMains} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o700); err != nil {
 			return nil, fmt.Errorf("创建数据目录: %w", err)
 		}
@@ -155,27 +129,37 @@ func (s *Store) acquireContext(ctx context.Context) (func(), error) {
 // NextID 分配下一个编号：在锁内取 max(counter.txt, 目录扫描到的最大编号) + 1 并回写 counter.txt。
 // counter.txt 缺失、被手改或切分支后滞后，都由扫描兜底，编号只增不减。
 func (tx *Tx) NextID() (string, error) {
-	max := tx.readCounter()
-	for _, sub := range []string{DirTasks, DirArchiveDone, DirArchivePaused} {
+	return tx.nextID(counterName, "T", model.IDNumber, DirTasks, DirArchiveDone, DirArchivePaused)
+}
+
+func (tx *Tx) nextID(counter, prefix string, parse func(string) (int, bool), dirs ...string) (string, error) {
+	max := tx.readCounter(counter)
+	for _, sub := range dirs {
 		entries, err := os.ReadDir(filepath.Join(tx.s.dir, sub))
 		if err != nil {
 			return "", fmt.Errorf("扫描 %s: %w", sub, err)
 		}
 		for _, e := range entries {
-			if n, ok := fileNum(e.Name()); ok && n > max {
+			if !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			if n, ok := parse(strings.TrimSuffix(e.Name(), ".md")); ok && n > max {
 				max = n
 			}
 		}
 	}
 	next := max + 1
-	if err := writeFileAtomic(tx.s.dir, counterName, []byte(strconv.Itoa(next)+"\n")); err != nil {
-		return "", fmt.Errorf("写入 counter.txt: %w", err)
+	if next < 1 {
+		return "", model.E(model.CodeInvalidField, "编号超出可用范围")
 	}
-	return fmt.Sprintf("T-%03d", next), nil
+	if err := writeFileAtomic(tx.s.dir, counter, []byte(strconv.Itoa(next)+"\n")); err != nil {
+		return "", fmt.Errorf("写入 %s: %w", counter, err)
+	}
+	return fmt.Sprintf("%s-%03d", prefix, next), nil
 }
 
-func (tx *Tx) readCounter() int {
-	data, err := os.ReadFile(filepath.Join(tx.s.dir, counterName))
+func (tx *Tx) readCounter(counter string) int {
+	data, err := os.ReadFile(filepath.Join(tx.s.dir, counter))
 	if err != nil {
 		return 0
 	}
@@ -184,6 +168,30 @@ func (tx *Tx) readCounter() int {
 		return 0
 	}
 	return n
+}
+
+// OccupiedIDs 只检查文件名。即使活跃副本损坏，同号低优先级残留也不能当作有效记录。
+func (tx *Tx) OccupiedIDs(sub string) (map[string]bool, error) {
+	valid := model.ValidID
+	switch sub {
+	case DirMains:
+		valid = model.ValidMainID
+	case DirTasks, DirArchivePaused:
+	default:
+		return nil, model.E(model.CodeInvalidField, "无效的编号目录")
+	}
+	files, err := os.ReadDir(filepath.Join(tx.s.dir, sub))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(files))
+	for _, f := range files {
+		id, ok := strings.CutSuffix(f.Name(), ".md")
+		if ok && !f.IsDir() && valid(id) {
+			out[id] = true
+		}
+	}
+	return out, nil
 }
 
 // Get 读取活跃任务，同时返回磁盘内容的 sha256。
@@ -244,7 +252,7 @@ func (tx *Tx) listAt(sub string) ([]Entry, []string, error) {
 	}
 	var ids []string
 	for _, e := range entries {
-		if ValidID(strings.TrimSuffix(e.Name(), ".md")) {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") && ValidID(strings.TrimSuffix(e.Name(), ".md")) {
 			ids = append(ids, strings.TrimSuffix(e.Name(), ".md"))
 		}
 	}
@@ -327,10 +335,35 @@ func (tx *Tx) Move(id, expectedSHA, fromDir, toDir string, updated []byte) error
 	if err := CheckSHA(expectedSHA, SHA256Hex(old), id); err != nil {
 		return err
 	}
+	return tx.moveChecked(id, fromDir, toDir, updated)
+}
+
+func (tx *Tx) moveChecked(id, fromDir, toDir string, updated []byte) error {
+	if err := tx.writeChecked(toDir, id, updated, false); err != nil {
+		return err
+	}
+	return tx.remove(fromDir, id)
+}
+
+// ErrNewTaskPublished 表示新卡已经创建，但目录同步或回读失败。保留归档供人工核对。
+var ErrNewTaskPublished = errors.New("接力卡已写入，未能验证，请核对源卡和归档")
+
+func (tx *Tx) writeChecked(toDir, id string, updated []byte, exclusive bool) (err error) {
 	dstDir := filepath.Join(tx.s.dir, toDir)
 	dst := filepath.Join(dstDir, id+".md")
-	if err := writeFileAtomic(dstDir, id+".md", updated); err != nil {
-		return fmt.Errorf("写入归档 %s: %w", id, err)
+	published, err := publishFile(dstDir, id+".md", updated, exclusive)
+	if exclusive && published {
+		defer func() {
+			if err != nil {
+				err = errors.Join(ErrNewTaskPublished, err)
+			}
+		}()
+	}
+	if err != nil {
+		if exclusive && errors.Is(err, fs.ErrExist) {
+			return model.E(model.CodeArchiveConflict, "目标 %s 已存在", id)
+		}
+		return fmt.Errorf("写入 %s: %w", id, err)
 	}
 	back, err := os.ReadFile(dst)
 	if err != nil {
@@ -339,6 +372,10 @@ func (tx *Tx) Move(id, expectedSHA, fromDir, toDir string, updated []byte) error
 	if !bytes.Equal(back, updated) {
 		return model.E(model.CodeArchiveConflict, "归档 %s 回读内容与写入不一致", id)
 	}
+	return nil
+}
+
+func (tx *Tx) remove(fromDir, id string) error {
 	if err := os.Remove(tx.path(fromDir, id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("移除 %s/%s.md: %w", fromDir, id, err)
 	}
@@ -363,27 +400,37 @@ func (tx *Tx) checkSHA(sub, id, expectedSHA string) error {
 
 // writeFileAtomic 先写同目录临时文件并 fsync，再 rename 覆盖目标；读者不会看到半截内容。
 func writeFileAtomic(dir, name string, data []byte) error {
+	_, err := publishFile(dir, name, data, false)
+	return err
+}
+
+func publishFile(dir, name string, data []byte, exclusive bool) (bool, error) {
 	tmp, err := os.CreateTemp(dir, "."+name+".*.tmp")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return false, err
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
-		return err
+	// 新卡用同目录硬链接原子发布，目标已存在时不会被替换。
+	publish := os.Rename
+	if exclusive {
+		publish = os.Link
 	}
-	return syncDir(dir)
+	if err := publish(tmpName, filepath.Join(dir, name)); err != nil {
+		return false, err
+	}
+	return true, syncDir(dir)
 }
 
 // syncDir 尽力把目录项刷盘；文件系统不支持目录 fsync 时忽略。

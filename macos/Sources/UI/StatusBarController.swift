@@ -11,8 +11,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private let store: BoardStore
     private let loginItem: LoginItemManager
-    /// 内联验收/打回草稿归控制器持有：Popover 关闭（含 transient 点外自关）时统一复位。
+    /// 所有关闭路径统一复位内联验收/打回草稿。
     private let popoverDraft = InlineActionDraft()
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var dismissPolicy = PopoverDismissPolicy()
     var onNewTask: (() -> Void)?
     var onOpenMainWindow: (() -> Void)?
     /// 点击 Popover 任务卡空白处：收起 Popover → 打开主窗口并高亮选中该任务。
@@ -25,7 +28,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         self.loginItem = loginItem
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.animates = true
         popover.delegate = self
         // 初始给紧凑基准尺寸，避免首帧拉出旧版的 520pt 死白；有任务时由内容自适应接管。
@@ -72,11 +75,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         updatePopoverSize()
     }
 
+    isolated deinit {
+        stopDismissMonitors()
+    }
+
     static let compactHeight: CGFloat = 250
 
     func updateBadge() {
         guard let button = statusItem.button else { return }
-        let state = BoardLogic.badge(snapshot: store.snapshot, error: store.loadError)
+        let state = BoardLogic.badge(snapshot: store.snapshot, error: store.loadError, showTodoInBadge: store.showTodoInBadge)
         let font = NSFont.menuBarFont(ofSize: 0)
         button.attributedTitle = NSAttributedString(string: " " + state.text,
                                                     attributes: [.foregroundColor: color(for: state.color), .font: font])
@@ -120,15 +127,100 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         updateBadge()
         updatePopoverSize()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard popover.isShown else { return }
         NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController?.view.window?.makeKey()
+        startDismissMonitors()
     }
 
     func closePopover() {
-        popover.performClose(nil)
+        // performClose 在有附着子窗口时可能拒绝关闭。
+        popover.close()
     }
 
-    /// 覆盖全部关闭路径（含 transient 点击外部自关）：复位内联表单草稿。
     func popoverDidClose(_ notification: Notification) {
+        stopDismissMonitors()
         popoverDraft.cancel()
+    }
+
+    private func startDismissMonitors() {
+        stopDismissMonitors()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.dismissIfOutside(NSEvent.mouseLocation)
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 && !self.dismissPolicy.isMenuTracking {
+                    if self.popoverDraft.isEditing {
+                        self.popoverDraft.cancel()
+                    } else {
+                        self.closePopover()
+                    }
+                    return nil
+                }
+            } else {
+                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+                self.dismissIfOutside(point)
+            }
+            return event  // 主窗口仍应收到本次点击。
+        }
+
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(appDidResignActive(_:)),
+                           name: NSApplication.didResignActiveNotification, object: NSApp)
+        center.addObserver(self, selector: #selector(menuDidBeginTracking(_:)),
+                           name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(menuDidEndTracking(_:)),
+                           name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+
+    private func stopDismissMonitors() {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = nil
+        localMonitor = nil
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSApplication.didResignActiveNotification, object: NSApp)
+        center.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
+        dismissPolicy = PopoverDismissPolicy()
+    }
+
+    private func dismissIfOutside(_ point: NSPoint) {
+        guard popover.isShown else { return }
+        var frames: [NSRect] = []
+        func collectFrames(_ window: NSWindow) {
+            frames.append(window.frame)
+            for child in window.childWindows ?? [] where child.isVisible {
+                collectFrames(child)
+            }
+        }
+        if let window = popover.contentViewController?.view.window {
+            collectFrames(window)
+        }
+        let buttonFrame = statusItem.button.flatMap { button in
+            button.window?.convertToScreen(button.convert(button.bounds, to: nil))
+        }
+        if PopoverDismissPolicy.shouldDismissOnClick(clickPoint: point, popoverFrames: frames,
+                                                    statusButtonFrame: buttonFrame, isMenuTracking: dismissPolicy.isMenuTracking) {
+            closePopover()
+        }
+    }
+
+    @objc private func appDidResignActive(_ notification: Notification) {
+        if dismissPolicy.didResignActive(isShown: popover.isShown) {
+            closePopover()
+        }
+    }
+
+    @objc private func menuDidBeginTracking(_ notification: Notification) {
+        dismissPolicy.beginMenuTracking()
+    }
+
+    @objc private func menuDidEndTracking(_ notification: Notification) {
+        if dismissPolicy.endMenuTracking(isShown: popover.isShown, isAppActive: NSApp.isActive) {
+            closePopover()
+        }
     }
 }

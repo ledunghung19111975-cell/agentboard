@@ -7,6 +7,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,6 +89,9 @@ func (b *Board) ResolveZoneForDir(dir string) (zoneName, resolvedDir string, err
 	}
 	zone, err := b.cfg.Zones.Resolve(resolved)
 	if err == nil {
+		if err := b.cfg.Zones.CheckLexicalPath(abs, resolved, zone); err != nil {
+			return "", "", err
+		}
 		return zone.Name, resolved, nil
 	}
 	if e, ok := model.AsError(err); ok && e.Code == model.CodeZoneNotFound {
@@ -158,8 +163,9 @@ type Filter struct {
 
 // Entry 是一条任务及其磁盘指纹。
 type Entry struct {
-	Task   model.Task
-	SHA256 string
+	MainTitle string
+	Task      model.Task
+	SHA256    string
 }
 
 // ListEntries 在单次持锁内返回带磁盘指纹的任务，按编号升序；默认只含活跃任务。
@@ -173,7 +179,7 @@ func (b *Board) ListEntries(f Filter) ([]Entry, []string, error) {
 		}
 		warnings = append(warnings, w...)
 		for _, e := range active {
-			entries = append(entries, Entry{Task: e.Task, SHA256: e.SHA256})
+			entries = append(entries, taskEntry(tx, &e.Task, e.SHA256))
 		}
 		if f.IncludePaused {
 			paused, w, err := tx.ListPaused()
@@ -182,7 +188,7 @@ func (b *Board) ListEntries(f Filter) ([]Entry, []string, error) {
 			}
 			warnings = append(warnings, w...)
 			for _, e := range paused {
-				entries = append(entries, Entry{Task: e.Task, SHA256: e.SHA256})
+				entries = append(entries, taskEntry(tx, &e.Task, e.SHA256))
 			}
 		}
 		return nil
@@ -241,18 +247,16 @@ func (b *Board) ListArchivedEntries(f ArchivedFilter) (entries []Entry, total in
 	q := strings.ToLower(strings.TrimSpace(f.Query))
 	err = b.st.WithLock(func(tx *store.Tx) error {
 		// 只扫文件名即可拿到活跃与暂停的编号集合，用于跳过归档目录里的撞号残留。
-		live := make(map[string]bool)
-		for _, sub := range []string{store.DirTasks, store.DirArchivePaused} {
-			names, e := os.ReadDir(filepath.Join(b.st.Dir(), sub))
-			if e != nil {
-				return e
-			}
-			for _, name := range names {
-				id := strings.TrimSuffix(name.Name(), ".md")
-				if store.ValidID(id) {
-					live[id] = true
-				}
-			}
+		live, e := tx.OccupiedIDs(store.DirTasks)
+		if e != nil {
+			return e
+		}
+		paused, e := tx.OccupiedIDs(store.DirArchivePaused)
+		if e != nil {
+			return e
+		}
+		for id := range paused {
+			live[id] = true
 		}
 		done, w, e := tx.ListDone()
 		if e != nil {
@@ -271,13 +275,14 @@ func (b *Board) ListArchivedEntries(f ArchivedFilter) (entries []Entry, total in
 			if f.Voided != nil && t.Voided != *f.Voided {
 				continue
 			}
+			entry := taskEntry(tx, &t, en.SHA256)
 			if q != "" {
-				hay := strings.ToLower(strings.Join([]string{t.ID, t.Title, t.Platform, t.Goal, t.Next}, "\n"))
+				hay := strings.ToLower(strings.Join([]string{t.ID, t.Title, t.Platform, t.Goal, t.Next, t.MainID, entry.MainTitle}, "\n"))
 				if !strings.Contains(hay, q) {
 					continue
 				}
 			}
-			matched = append(matched, Entry{Task: t, SHA256: en.SHA256})
+			matched = append(matched, entry)
 		}
 		total = len(matched)
 		sort.SliceStable(matched, func(i, j int) bool {
@@ -303,68 +308,47 @@ func (b *Board) ListArchivedEntries(f ArchivedFilter) (entries []Entry, total in
 // Get 读取活跃或已暂停的任务，同时返回磁盘指纹。语义刻意不含 archive/done/：
 // 写操作的入口都走它，避免任何写路径误碰已归档文件；要读历史归档请用 GetAny。
 func (b *Board) Get(id string) (*model.Task, string, error) {
-	id, err := store.CanonicalID(id)
+	e, _, err := b.GetEntry(id, false)
 	if err != nil {
 		return nil, "", err
 	}
-	var t *model.Task
-	var sha string
-	err = b.st.WithLock(func(tx *store.Tx) error {
-		var err error
-		if t, sha, err = tx.Get(id); err == nil {
-			return nil
-		}
-		if _, ok := model.AsError(err); !ok {
-			return err
-		}
-		t, sha, err = tx.GetPaused(id)
-		return err
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	return t, sha, nil
+	return &e.Task, e.SHA256, nil
 }
 
-// GetAny 按 活跃 → 已暂停 → 已归档 的优先级读取任务；第 3 个返回值表示是否命中 archive/done/。
-// 仅当上一级明确「不存在」（TASK_NOT_FOUND）时才继续下一级；I/O 或格式错误直接返回，
-// 绝不因活跃文件损坏而静默改读归档副本。
+// GetAny 保留原有返回值，需任务书或主线标题的入口使用 GetEntry。
 func (b *Board) GetAny(id string) (*model.Task, string, bool, error) {
-	id, err := store.CanonicalID(id)
+	e, archived, err := b.GetEntry(id, true)
 	if err != nil {
 		return nil, "", false, err
 	}
-	var t *model.Task
-	var sha string
+	return &e.Task, e.SHA256, archived, nil
+}
+
+func (b *Board) GetEntry(id string, includeDone bool) (Entry, bool, error) {
+	id, err := model.CanonicalID(id)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	var out Entry
 	var archived bool
 	err = b.st.WithLock(func(tx *store.Tx) error {
-		var err error
-		if t, sha, err = tx.Get(id); err == nil {
-			return nil
+		t, sha, err := tx.Get(id)
+		if isCode(err, model.CodeTaskNotFound) {
+			t, sha, err = tx.GetPaused(id)
 		}
-		if e, ok := model.AsError(err); !ok || e.Code != model.CodeTaskNotFound {
-			return err
+		if includeDone && isCode(err, model.CodeTaskNotFound) {
+			t, sha, err = tx.GetDone(id)
+			archived = err == nil
 		}
-		if t, sha, err = tx.GetPaused(id); err == nil {
-			return nil
-		}
-		if e, ok := model.AsError(err); !ok || e.Code != model.CodeTaskNotFound {
-			return err
-		}
-		t, sha, err = tx.GetDone(id)
 		if err != nil {
 			return err
 		}
-		archived = true
+		out = taskEntry(tx, t, sha)
 		return nil
 	})
-	if err != nil {
-		return nil, "", false, err
-	}
-	return t, sha, archived, nil
+	return out, archived, err
 }
 
-// Create 人建一张任务卡：状态为待开始，等待分派。
 func (b *Board) Create(in model.CreateInput) (*model.Task, error) {
 	e, err := b.CreateEntry(in)
 	if err != nil {
@@ -378,22 +362,17 @@ func (b *Board) CreateEntry(in model.CreateInput) (Entry, error) {
 	in.Actor = model.ActorHuman
 	in.Now = b.now()
 	// 先校验标题、清单等纯字段，再去碰文件系统和分区，让最常见的填写错误最先暴露。
+	if in.MainID != "" {
+		id, err := model.CanonicalMainID(in.MainID)
+		if err != nil {
+			return Entry{}, err
+		}
+		in.MainID = id
+	}
 	if err := model.ValidateCreate(in); err != nil {
 		return Entry{}, err
 	}
-	abs, err := model.AbsPath(in.ProjectDir)
-	if err != nil {
-		return Entry{}, model.E(model.CodeInvalidField, "项目目录无效：%v", err)
-	}
-	in.ProjectDir = abs
-	projectDir, err := model.ResolvePath(abs)
-	if err != nil {
-		return Entry{}, model.E(model.CodeInvalidField, "项目目录无效：%v", err)
-	}
-	if fi, err := os.Stat(projectDir); err != nil || !fi.IsDir() {
-		return Entry{}, model.E(model.CodeInvalidField, "项目目录不是文件夹：%s", projectDir)
-	}
-	zone, err := b.zoneFor(projectDir, in.Zone)
+	zone, projectDir, err := b.resolveDirForZone(in.ProjectDir, in.Zone)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -401,6 +380,9 @@ func (b *Board) CreateEntry(in model.CreateInput) (Entry, error) {
 	in.Zone = zone.Name
 	var out Entry
 	err = b.st.WithLock(func(tx *store.Tx) error {
+		if _, err := b.validateMainRef(tx, in.MainID, in.Zone, false); err != nil {
+			return err
+		}
 		id, err := tx.NextID()
 		if err != nil {
 			return err
@@ -413,7 +395,7 @@ func (b *Board) CreateEntry(in model.CreateInput) (Entry, error) {
 		if err != nil {
 			return err
 		}
-		out = Entry{Task: *t, SHA256: sha}
+		out = taskEntry(tx, t, sha)
 		return nil
 	})
 	if err != nil {
@@ -424,18 +406,6 @@ func (b *Board) CreateEntry(in model.CreateInput) (Entry, error) {
 }
 
 // zoneFor 确定项目目录所属分区：真实路径必须唯一命中；调用方指定了分区时还要与之一致。
-func (b *Board) zoneFor(projectDir, want string) (*model.Zone, error) {
-	zone, err := b.cfg.Zones.Resolve(projectDir)
-	if err != nil {
-		return nil, err
-	}
-	if want != "" && want != zone.Name {
-		return nil, model.E(model.CodeZoneDenied, "项目目录属于分区「%s」，与指定的「%s」不一致", zone.Name, want)
-	}
-	return zone, nil
-}
-
-// eventSpec 描述写盘成功后要追加到事件信箱的通知；零值不发事件。
 type eventSpec struct {
 	typ    string
 	reason string
@@ -575,7 +545,7 @@ func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explic
 			return err
 		}
 		out.SelfSeq = b.emitEvent(&eventSpec{typ: events.TypeRejected, reason: reason}, t)
-		out.Entry = Entry{Task: *t, SHA256: newSHA}
+		out.Entry = taskEntry(tx, t, newSHA)
 		out.Rejected = true
 		out.Message = "[AgentBoard] 已按用户口令自动打回 " + t.ID + "「" + t.Title + "」（原因：" + reason + "），任务已退回「进行中」并交还 Agent，请结合上述修改意见返工并在完成后重新 task_submit_review。"
 		return nil
@@ -645,7 +615,7 @@ func (b *Board) SubmitEntry(id, expectedSHA string, in model.SubmitInput) (Entry
 		if err != nil {
 			return err
 		}
-		out = Entry{Task: *t, SHA256: newSHA}
+		out = taskEntry(tx, t, newSHA)
 		return nil
 	}); err != nil {
 		return Entry{}, err
@@ -696,7 +666,7 @@ func (b *Board) ResumeEntry(id, expectedSHA string) (Entry, error) {
 			return err
 		}
 		b.emitEvent(&eventSpec{typ: events.TypeResumed}, t)
-		out = Entry{Task: *t, SHA256: store.SHA256Hex(data)}
+		out = taskEntry(tx, t, store.SHA256Hex(data))
 		return nil
 	}); err != nil {
 		return Entry{}, err
@@ -725,6 +695,15 @@ func (b *Board) EditEntry(id, expectedSHA string, in model.EditInput) (Entry, er
 		if err := store.CheckSHA(expectedSHA, sha, id); err != nil {
 			return err
 		}
+		if in.MainID != nil {
+			m, err := b.validateMainRef(tx, *in.MainID, t.Zone, false)
+			if err != nil {
+				return err
+			}
+			if m != nil {
+				in.MainID = &m.ID
+			}
+		}
 		before, err := model.MarshalTask(t)
 		if err != nil {
 			return err
@@ -737,7 +716,7 @@ func (b *Board) EditEntry(id, expectedSHA string, in model.EditInput) (Entry, er
 			return err
 		}
 		if bytes.Equal(before, after) {
-			out = Entry{Task: *t, SHA256: sha}
+			out = taskEntry(tx, t, sha)
 			return nil
 		}
 		newSHA, err := tx.Save(t, sha)
@@ -745,7 +724,7 @@ func (b *Board) EditEntry(id, expectedSHA string, in model.EditInput) (Entry, er
 			return err
 		}
 		changed = true
-		out = Entry{Task: *t, SHA256: newSHA}
+		out = taskEntry(tx, t, newSHA)
 		return nil
 	})
 	if err != nil {
@@ -784,7 +763,7 @@ func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Ta
 			return err
 		}
 		b.emitEvent(ev, t)
-		out = Entry{Task: *t, SHA256: store.SHA256Hex(data)}
+		out = taskEntry(tx, t, store.SHA256Hex(data))
 		return nil
 	}); err != nil {
 		return Entry{}, err
@@ -821,7 +800,7 @@ func (b *Board) updateEntryEvent(id, expectedSHA string, apply func(*model.Task)
 			return err
 		}
 		b.emitEvent(ev, t)
-		out = Entry{Task: *t, SHA256: newSHA}
+		out = taskEntry(tx, t, newSHA)
 		return nil
 	}); err != nil {
 		return Entry{}, err
@@ -867,6 +846,8 @@ type CheckView struct {
 
 // TaskView 是回给 MCP 的任务摘要。
 type TaskView struct {
+	MainID           string      `json:"main_id,omitempty"`
+	MainTitle        string      `json:"main_title,omitempty"`
 	ID               string      `json:"id"`
 	Title            string      `json:"title"`
 	Zone             string      `json:"zone"`
@@ -884,6 +865,7 @@ type TaskView struct {
 
 // TaskDetailView 是 MCP task_get 回给 Agent 的任务完整详情：TaskView 全部字段 + 目标、时间与验收记录。
 type TaskDetailView struct {
+	FromTaskID string `json:"from_task_id,omitempty"`
 	TaskView
 	Goal         string   `json:"goal"`
 	Created      string   `json:"created"`
@@ -919,6 +901,7 @@ type Result struct {
 func view(t *model.Task, sha string) TaskView {
 	done, total := t.Progress()
 	v := TaskView{
+		MainID:           t.MainID,
 		ID:               t.ID,
 		Title:            t.Title,
 		Zone:             t.Zone,
@@ -942,6 +925,7 @@ func view(t *model.Task, sha string) TaskView {
 
 func detailView(t *model.Task, sha string, archived bool) TaskDetailView {
 	return TaskDetailView{
+		FromTaskID:   t.FromTaskID,
 		TaskView:     view(t, sha),
 		Goal:         t.Goal,
 		Created:      t.Created,
@@ -972,7 +956,13 @@ func (v TaskView) result(action string) Result {
 
 // List 返回锁定分区内的活跃任务。
 func (s *Scope) List(in ListInput) ([]TaskView, error) {
-	var out []TaskView
+	out, _, err := s.ListWithMains(in)
+	return out, err
+}
+
+func (s *Scope) ListWithMains(in ListInput) ([]TaskView, []MainView, error) {
+	out := []TaskView{}
+	mains := []MainView{}
 	err := s.b.st.WithLock(func(tx *store.Tx) error {
 		entries, _, err := tx.List()
 		if err != nil {
@@ -980,20 +970,26 @@ func (s *Scope) List(in ListInput) ([]TaskView, error) {
 		}
 		for _, e := range entries {
 			t := &e.Task
-			if t.Zone != s.zone.Name {
+			if t.Zone != s.zone.Name || (in.Status != "" && t.Status != in.Status) || (in.Owner != "" && t.Owner != in.Owner) {
 				continue
 			}
-			if (in.Status != "" && t.Status != in.Status) || (in.Owner != "" && t.Owner != in.Owner) {
-				continue
+			v := view(t, e.SHA256)
+			v.MainTitle = s.mainTitle(tx, t.MainID)
+			out = append(out, v)
+		}
+		lines, _, err := tx.ListMains()
+		if err != nil {
+			return err
+		}
+		for _, e := range lines {
+			m := e.Main
+			if m.Zone == s.zone.Name && s.zone.Allows(m.ProjectDir) {
+				mains = append(mains, MainView{m.ID, m.Title, m.ProjectDir})
 			}
-			out = append(out, view(t, e.SHA256))
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return out, mains, err
 }
 
 // Get 只读返回锁定分区内的单个任务详情（活跃、已暂停或已归档）。
@@ -1014,6 +1010,7 @@ func (s *Scope) Get(taskID string) (TaskDetailView, error) {
 				return notInZone(id, s.zone.Name)
 			}
 			out = detailView(t, sha, false)
+			out.MainTitle = s.mainTitle(tx, t.MainID)
 			return nil
 		}
 		if e, ok := model.AsError(err); !ok || e.Code != model.CodeTaskNotFound {
@@ -1024,6 +1021,7 @@ func (s *Scope) Get(taskID string) (TaskDetailView, error) {
 				return notInZone(id, s.zone.Name)
 			}
 			out = detailView(t, "", false)
+			out.MainTitle = s.mainTitle(tx, t.MainID)
 			return nil
 		}
 		if e, ok := model.AsError(err); !ok || e.Code != model.CodeTaskNotFound {
@@ -1040,6 +1038,7 @@ func (s *Scope) Get(taskID string) (TaskDetailView, error) {
 			return notInZone(id, s.zone.Name)
 		}
 		out = detailView(t, "", true)
+		out.MainTitle = s.mainTitle(tx, t.MainID)
 		return nil
 	})
 	if err != nil {
@@ -1050,6 +1049,7 @@ func (s *Scope) Get(taskID string) (TaskDetailView, error) {
 
 // UpsertInput 是 MCP task_upsert 的入参。
 type UpsertInput struct {
+	MainID       string
 	TaskID       string
 	ExpectedSHA  string
 	Platform     string
@@ -1065,7 +1065,7 @@ type UpsertInput struct {
 }
 
 // Upsert 更新已有任务（登记开工或上报进度），TaskID 为空时新建。
-// 新建要过两道闸：必须 cross_session 或 needs_review；同目录已有活跃任务时返回候选而不建卡。
+// 新建必须 cross_session 或 needs_review，同目录已有活跃任务时默认返回候选。
 func (s *Scope) Upsert(in UpsertInput) (Result, error) {
 	if in.TaskID == "" {
 		return s.create(in)
@@ -1084,6 +1084,9 @@ func (s *Scope) Upsert(in UpsertInput) (Result, error) {
 			return alreadyPending(t)
 		}
 		if err := store.CheckSHA(in.ExpectedSHA, sha, id); err != nil {
+			return err
+		}
+		if err := s.bindMissingMain(tx, t, in.MainID); err != nil {
 			return err
 		}
 		artifacts := make([]string, 0, len(in.AddArtifacts))
@@ -1120,6 +1123,9 @@ func (s *Scope) Upsert(in UpsertInput) (Result, error) {
 	return res, nil
 }
 
+// ASCII 单词边界允许编号紧邻中文，同时避免 T-001 命中 T-0010 或 XT-001。
+var titleTaskID = regexp.MustCompile(`\bT-[0-9]{3,}\b`)
+
 func (s *Scope) create(in UpsertInput) (Result, error) {
 	if !in.CrossSession && !in.NeedsReview {
 		return Result{
@@ -1147,23 +1153,47 @@ func (s *Scope) create(in UpsertInput) (Result, error) {
 		Actor:      model.ActorMCP,
 		Now:        s.b.now(),
 	}
+	titleIDs := titleTaskID.FindAllString(strings.ToUpper(in.Title), model.MaxTitleRunes)
 	var res Result
 	err := s.b.st.WithLock(func(tx *store.Tx) error {
+		m, err := s.b.validateMainRef(tx, strings.TrimSpace(in.MainID), s.zone.Name, true)
+		if err != nil {
+			return err
+		}
+		if m != nil {
+			newInput.MainID = m.ID
+		}
 		entries, _, err := tx.List()
 		if err != nil {
 			return err
 		}
-		var cands []Candidate
+		var cands, referenced []Candidate
 		for _, e := range entries {
-			if e.Task.Zone == s.zone.Name && e.Task.ProjectDir == s.cwd {
-				cands = append(cands, Candidate{TaskID: e.Task.ID, Title: e.Task.Title, Status: string(e.Task.Status)})
+			t := &e.Task
+			if t.Zone != s.zone.Name || t.ProjectDir != s.cwd {
+				continue
 			}
+			c := Candidate{TaskID: t.ID, Title: t.Title, Status: string(t.Status)}
+			cands = append(cands, c)
+			// 仅在同分区、同目录的候选中比对规范编号，绝不按标题里的编号查库。
+			if t.Status == model.StatusReview && slices.Contains(titleIDs, t.ID) {
+				referenced = append(referenced, c)
+			}
+		}
+		if len(referenced) > 0 {
+			res = Result{
+				Action:     ActionSkipped,
+				Reason:     "标题引用了同目录的待验收任务，返工或补充不另建卡",
+				Hint:       "请直接对 candidates 中的原 task_id 调用 task_submit_review，追加最新改动、产物与验证说明。不要用 force_new 另建重复卡。",
+				Candidates: referenced,
+			}
+			return nil
 		}
 		if len(cands) > 0 && !in.ForceNew {
 			res = Result{
 				Action:     ActionSkipped,
 				Reason:     "该项目目录已有活跃任务，未建重复卡",
-				Hint:       "若是其中一项请带 task_id 重调；若确认是另一项独立任务，请优先把 cwd 设为具体子项目目录，或加 force_new=true 重调 task_upsert 建新卡",
+				Hint:       "待开始或进行中的任务请带原 task_id 调用 task_upsert。待验收任务返工后直接对原 task_id 调用 task_submit_review。仅完全独立的并行新任务可用 force_new=true。",
 				Candidates: cands,
 			}
 			return nil
@@ -1277,6 +1307,6 @@ func notInZone(id, zone string) error {
 }
 
 func alreadyPending(t *model.Task) error {
-	return model.E(model.CodeAlreadyPendingReview, "任务 %s 已是「待验收」，不能修改", t.ID).
-		WithHint("MCP 不能把待验收的任务改回进行中；补充产物或验证说明请调用 task_submit_review")
+	return model.E(model.CodeAlreadyPendingReview, "任务 %s 已是「待验收」，不能用 task_upsert 改回进行中", t.ID).
+		WithHint(model.PendingReviewHint)
 }

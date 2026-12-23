@@ -42,9 +42,10 @@ type Section struct {
 
 // Task 是一张任务卡，对应 tasks/ 或 archive/ 下的一个 Markdown 文件。
 type Task struct {
-	ID    string
-	Title string
-	Zone  string
+	MainID, FromTaskID string
+	ID                 string
+	Title              string
+	Zone               string
 	// ProjectDir 是经符号链接解析的项目目录绝对路径，也是 Artifacts 的相对路径基准。
 	ProjectDir string
 	Status     Status
@@ -97,6 +98,7 @@ func (t *Task) touch(now time.Time) {
 
 // CreateInput 是新建任务的入参。ProjectDir 须先经 ResolvePath 规范化。
 type CreateInput struct {
+	MainID     string
 	Title      string
 	Zone       string
 	ProjectDir string
@@ -125,6 +127,7 @@ func NewTask(id string, in CreateInput) (*Task, error) {
 	}
 	t := &Task{
 		ID:         id,
+		MainID:     in.MainID,
 		Title:      f.title,
 		Zone:       in.Zone,
 		ProjectDir: in.ProjectDir,
@@ -170,6 +173,9 @@ type createFields struct {
 // validateCreate 校验标题、责任方、平台、清单、下一步与备注，单行字段一律收拢空白。
 func validateCreate(in CreateInput) (createFields, error) {
 	var f createFields
+	if in.MainID != "" && !ValidMainID(in.MainID) {
+		return f, E(CodeInvalidField, "无效的 main_id")
+	}
 	f.title = oneLine(in.Title)
 	if err := checkText("title", f.title, MaxTitleRunes); err != nil {
 		return f, err
@@ -223,11 +229,14 @@ type ProgressInput struct {
 	Now          time.Time
 }
 
+// PendingReviewHint 供进度校验和看板写入前的提前拒绝共用。
+const PendingReviewHint = "不要用 force_new 另建返工卡。若用户在对话中要求修改，完成后直接对原 task_id 调用 task_submit_review 追加最新摘要、产物与验证说明，或请用户先打回原卡。"
+
 // ApplyProgress 登记开工（待开始 → 进行中）或上报进度（进行中保持不变）。
 func ApplyProgress(t *Task, in ProgressInput) error {
 	if in.Actor != ActorHuman && t.Status == StatusReview {
 		return E(CodeAlreadyPendingReview, "任务 %s 已是「待验收」，不能改回进行中", t.ID).
-			WithHint("等待人工验收；补充产物或验证说明请调用 task_submit_review")
+			WithHint(PendingReviewHint)
 	}
 	act := ActionProgress
 	if t.Status == StatusTodo {
@@ -300,7 +309,7 @@ type SubmitInput struct {
 }
 
 // ApplySubmitReview 把进行中的任务提交为「待验收」并交还用户；
-// 任务已是「待验收」时幂等追加新的产物与验证说明。platform 可省略，沿用开工时登记的平台。
+// 任务已是「待验收」时刷新摘要并追加新的产物与验证说明。platform 可省略，沿用开工时登记的平台。
 func ApplySubmitReview(t *Task, in SubmitInput) error {
 	platform, err := NormalizePlatform(in.Platform)
 	if err != nil {
@@ -334,11 +343,11 @@ func ApplySubmitReview(t *Task, in SubmitInput) error {
 		if platform != "" {
 			t.Platform = platform
 		}
-		t.Next = truncate("验收："+summary, MaxNextRunes)
 		t.addLog(in.Now, "[%s 提交待验收] %s；验证：%s", label, summary, verification)
 	} else {
 		t.addLog(in.Now, "[%s 补充待验收] %s；验证：%s", label, summary, verification)
 	}
+	t.Next = truncate("验收："+summary, MaxNextRunes)
 	t.Artifacts = mergeStrings(t.Artifacts, in.Artifacts)
 	t.touch(in.Now)
 	return nil
@@ -354,12 +363,19 @@ func startHint(actor Actor) string {
 
 // ApplyAccept 验收通过并归档，仅限人类。
 func ApplyAccept(t *Task, now time.Time, actor Actor) error {
+	return ApplyAcceptWithNote(t, "", now, actor)
+}
+
+func ApplyAcceptWithNote(t *Task, note string, now time.Time, actor Actor) error {
 	to, err := Transition(t.Status, ActionAccept, actor)
 	if err != nil {
 		return err
 	}
 	t.Status = to
-	t.addLog(now, "[%s 验收通过]", string(OwnerUser))
+	if note = oneLine(note); note != "" {
+		note = " " + note
+	}
+	t.addLog(now, "[用户 验收通过]%s", note)
 	t.touch(now)
 	return nil
 }
@@ -429,6 +445,7 @@ type CheckEditItem struct {
 // EditInput 是人工轻量编辑的入参：改标题、目标、下一步与验收清单文本。
 // 勾选状态只能经 SourceIndex 从原条款继承，新增条款一律未勾——人定条款、Agent 勾进度、人把验收关。
 type EditInput struct {
+	MainID    *string
 	Title     string
 	Goal      string
 	Next      string
@@ -494,11 +511,22 @@ func ApplyEdit(t *Task, in EditInput) error {
 	}
 
 	// 幂等：与原值完全一致就不算一次变更，避免空编辑日志与无意义写盘。
-	if t.Title == title && t.Goal == goal && t.Next == next && sameChecklist(t.Checklist, items) {
+	mainID := t.MainID
+	if in.MainID != nil {
+		mainID = *in.MainID
+		if mainID != "" && !ValidMainID(mainID) {
+			return E(CodeInvalidField, "无效的 main_id")
+		}
+	}
+	if mainID == t.MainID && t.Title == title && t.Goal == goal && t.Next == next && sameChecklist(t.Checklist, items) {
 		return nil
 	}
 
 	var changed []string
+	if mainID != t.MainID {
+		changed = append(changed, "所属主线")
+		t.MainID = mainID
+	}
 	if t.Title != title {
 		changed = append(changed, "标题")
 	}

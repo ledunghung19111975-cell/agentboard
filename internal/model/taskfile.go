@@ -18,6 +18,8 @@ const (
 
 // frontmatter 是任务文件头部 YAML 的字段集，顺序即输出顺序。
 type frontmatter struct {
+	MainID       string   `yaml:"main_id,omitempty"`
+	FromTaskID   string   `yaml:"from_task_id,omitempty"`
 	ID           string   `yaml:"id"`
 	Title        string   `yaml:"title"`
 	Zone         string   `yaml:"zone"`
@@ -39,7 +41,8 @@ var checkLineRe = regexp.MustCompile(`^- \[([ xX])\](?: (.*))?$`)
 // MarshalTask 把任务编码为 Markdown 文件内容。
 func MarshalTask(t *Task) ([]byte, error) {
 	head, err := yaml.Marshal(frontmatter{
-		ID:           t.ID,
+		ID:     t.ID,
+		MainID: t.MainID, FromTaskID: t.FromTaskID,
 		Title:        t.Title,
 		Zone:         t.Zone,
 		ProjectDir:   t.ProjectDir,
@@ -102,24 +105,38 @@ func MarshalTask(t *Task) ([]byte, error) {
 
 // UnmarshalTask 解析任务文件。id 是文件名对应的任务编号，须与 frontmatter 的 id 一致。
 func UnmarshalTask(data []byte, id string) (*Task, error) {
+	t, body, err := decodeTaskHeader(data, id)
+	if err != nil {
+		return nil, err
+	}
+	t.parseBody(string(body))
+	return t, nil
+}
+
+func UnmarshalTaskHeader(data []byte, id string) (*Task, error) {
+	t, _, err := decodeTaskHeader(data, id)
+	return t, err
+}
+func decodeTaskHeader(data []byte, id string) (*Task, []byte, error) {
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	if !bytes.HasPrefix(data, []byte("---\n")) {
-		return nil, E(CodeTaskFileInvalid, "任务文件缺少 frontmatter 起始行 ---")
+		return nil, nil, E(CodeTaskFileInvalid, "任务文件缺少 frontmatter 起始行 ---")
 	}
 	rest := data[4:]
 	end := closingDelim(rest)
 	if end < 0 {
-		return nil, E(CodeTaskFileInvalid, "任务文件的 frontmatter 没有结束行 ---")
+		return nil, nil, E(CodeTaskFileInvalid, "任务文件的 frontmatter 没有结束行 ---")
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(rest[:end]))
 	// 不认识的字段直接报错，避免下次写入时把手改的字段悄悄丢掉。
 	dec.KnownFields(true)
 	var fm frontmatter
 	if err := dec.Decode(&fm); err != nil {
-		return nil, E(CodeTaskFileInvalid, "frontmatter 解析失败：%v", err)
+		return nil, nil, E(CodeTaskFileInvalid, "frontmatter 解析失败：%v", err)
 	}
 	t := &Task{
-		ID:           fm.ID,
+		ID:     fm.ID,
+		MainID: fm.MainID, FromTaskID: fm.FromTaskID,
 		Title:        fm.Title,
 		Zone:         fm.Zone,
 		ProjectDir:   fm.ProjectDir,
@@ -135,13 +152,13 @@ func UnmarshalTask(data []byte, id string) (*Task, error) {
 		ResumeWhen:   fm.ResumeWhen,
 	}
 	if err := t.validate(id); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	nl := bytes.IndexByte(rest[end:], '\n')
 	if nl >= 0 {
-		t.parseBody(string(rest[end+nl+1:]))
+		return t, rest[end+nl+1:], nil
 	}
-	return t, nil
+	return t, nil, nil
 }
 
 // closingDelim 返回 frontmatter 结束行 --- 在 s 中的起始下标，找不到返回 -1。
@@ -163,6 +180,10 @@ func (t *Task) validate(id string) error {
 	switch {
 	case t.ID != id:
 		return E(CodeTaskFileInvalid, "frontmatter 的 id「%s」与文件名「%s」不一致", t.ID, id)
+	case t.MainID != "" && !ValidMainID(t.MainID):
+		return E(CodeTaskFileInvalid, "无效的 main_id")
+	case t.FromTaskID != "" && (!ValidID(t.FromTaskID) || t.ID == t.FromTaskID):
+		return E(CodeTaskFileInvalid, "无效的 from_task_id")
 	case !t.Status.valid():
 		return E(CodeTaskFileInvalid, "未知状态「%s」", string(t.Status))
 	case !t.Owner.valid():
@@ -179,6 +200,18 @@ func (t *Task) validate(id string) error {
 
 // parseBody 按二级标题切分正文。三个固定小节解析成结构化字段，其余小节原样保留。
 func (t *Task) parseBody(body string) {
+	var secs []Section
+	t.Preamble, secs = splitSections(body)
+	for _, sec := range secs {
+		t.parseSection(sec)
+	}
+}
+func splitSections(body string) (string, []Section) {
+	pre, secs, _ := scanSections(body)
+	return pre, secs
+}
+
+func scanSections(body string) (string, []Section, bool) {
 	var pre []string
 	var secs []Section
 	cur := -1
@@ -198,31 +231,32 @@ func (t *Task) parseBody(body string) {
 			secs[cur].Body = append(secs[cur].Body, ln)
 		}
 	}
-	t.Preamble = strings.TrimSpace(strings.Join(pre, "\n"))
-	for _, sec := range secs {
-		switch sec.Title {
-		case SectionGoal:
-			t.Goal = strings.TrimSpace(strings.Join(sec.Body, "\n"))
-		case SectionCheck:
-			for _, ln := range sec.Body {
-				if m := checkLineRe.FindStringSubmatch(strings.TrimRight(ln, " \t")); m != nil {
-					t.Checklist = append(t.Checklist, CheckItem{
-						Text:    strings.TrimRight(m[2], " \t"),
-						Checked: m[1] != " ",
-					})
-				} else if strings.TrimSpace(ln) != "" {
-					t.ChecklistExtra = append(t.ChecklistExtra, ln)
-				}
+	return strings.TrimSpace(strings.Join(pre, "\n")), secs, inFence
+}
+
+func (t *Task) parseSection(sec Section) {
+	switch sec.Title {
+	case SectionGoal:
+		t.Goal = strings.TrimSpace(strings.Join(sec.Body, "\n"))
+	case SectionCheck:
+		for _, ln := range sec.Body {
+			if m := checkLineRe.FindStringSubmatch(strings.TrimRight(ln, " \t")); m != nil {
+				t.Checklist = append(t.Checklist, CheckItem{
+					Text:    strings.TrimRight(m[2], " \t"),
+					Checked: m[1] != " ",
+				})
+			} else if strings.TrimSpace(ln) != "" {
+				t.ChecklistExtra = append(t.ChecklistExtra, ln)
 			}
-		case SectionReview:
-			for _, ln := range sec.Body {
-				if strings.TrimSpace(ln) != "" {
-					t.ReviewLog = append(t.ReviewLog, strings.TrimRight(ln, " \t"))
-				}
-			}
-		default:
-			t.ExtraSections = append(t.ExtraSections, Section{Title: sec.Title, Body: trimBlankEdges(sec.Body)})
 		}
+	case SectionReview:
+		for _, ln := range sec.Body {
+			if strings.TrimSpace(ln) != "" {
+				t.ReviewLog = append(t.ReviewLog, strings.TrimRight(ln, " \t"))
+			}
+		}
+	default:
+		t.ExtraSections = append(t.ExtraSections, Section{Title: sec.Title, Body: trimBlankEdges(sec.Body)})
 	}
 }
 

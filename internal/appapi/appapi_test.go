@@ -1,3 +1,5 @@
+//go:build appapi
+
 package appapi
 
 import (

@@ -35,7 +35,9 @@ func (s *server) instructionsFor() string {
 		"流程：task_list 确认 task_id → task_upsert 登记开工并回写进度 → 完成后 task_submit_review " +
 		"提交 summary、artifacts、verification → 等待人工验收，被打回就按打回原因继续。\n" +
 		cwd +
-		"任务进入「待验收」后不要再修改它。"
+		"不得用 task_upsert 把「待验收」任务改回进行中。严禁为原任务的返工、修正或回退另建新卡（如「T-xxx 返工」）。" +
+		"用户在对话中要求修改时，改完直接对原 task_id 调用 task_submit_review 补交最新摘要、产物与验证，或请用户先打回原卡。" +
+		"补交保持待验收状态，刷新摘要，幂等合并产物，并追加验证记录。"
 }
 
 var versionRe = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
@@ -254,13 +256,8 @@ func (s *server) lockZone(abs, resolved string, expected *model.Zone) (*model.Zo
 		}
 		return nil, err
 	}
-	if lexical := model.LexicalPath(abs); lexical != resolved {
-		if lexicalZone, err := zones.MatchLexical(lexical); err != nil {
-			return nil, err
-		} else if lexicalZone != nil && lexicalZone.Name != zone.Name {
-			return nil, model.E(model.CodeZoneDenied,
-				"cwd %s 经符号链接跨区：字面位置在分区「%s」，真实位置在「%s」", abs, lexicalZone.Name, zone.Name)
-		}
+	if err := zones.CheckLexicalPath(abs, resolved, zone); err != nil {
+		return nil, err
 	}
 	if expected != nil && zone.Name != expected.Name {
 		return nil, model.E(model.CodeZoneDenied,

@@ -1,0 +1,81 @@
+{
+  "ok": true,
+  "data": {
+    "main_lines": [
+      {
+        "id": "M-001",
+        "title": "文档发布",
+        "zone": "demo",
+        "project_dir": "/opt/example/project",
+        "status": "进行中",
+        "created": "2026-12-23",
+        "updated": "2026-12-23",
+        "goal": "完成使用手册与示例",
+        "sha256": "718b7287857dd2c4d4273125a741c2d867a0cf7a5238a4c2768a97ccf47c6285",
+        "done_count": 1,
+        "voided_count": 0,
+        "review_count": 0,
+        "doing_count": 0,
+        "todo_count": 1,
+        "paused_count": 0
+      }
+    ],
+    "version": "0.1.0",
+    "data_dir": "/opt/example/data",
+    "config_path": "/opt/example/config/agentboard/config.toml",
+    "config_exists": true,
+    "zones": [
+      {
+        "name": "demo",
+        "allow_roots": [
+          "/opt/example/project"
+        ],
+        "deny_roots": []
+      }
+    ],
+    "tasks": [
+      {
+        "main_id": "M-001",
+        "main_title": "文档发布",
+        "from_task_id": "T-001",
+        "id": "T-002",
+        "title": "补充发布说明",
+        "zone": "demo",
+        "project_dir": "/opt/example/project",
+        "status": "待开始",
+        "owner": "用户",
+        "platform": "",
+        "next": "承接自 T-001 验收通过",
+        "created": "2026-12-23",
+        "updated": "2026-12-23",
+        "artifacts": [],
+        "voided": false,
+        "paused_reason": "",
+        "resume_when": "",
+        "goal": "",
+        "checklist": [
+          {
+            "checked": false,
+            "text": "承接 T-001 交付物完成本阶段目标"
+          },
+          {
+            "checked": false,
+            "text": "整理产出并提交人工验收"
+          }
+        ],
+        "checklist_extra": [],
+        "review_log": [
+          "- 2026-12-23 01:22 [用户 接力建卡] 承接自 T-001 验收通过"
+        ],
+        "extra_sections": [],
+        "preamble": "",
+        "sha256": "c15d353fa81b07c7e4082e8e6536ada019ebb3f2e6b5cd67b04c4090500bdccf",
+        "brief": "【任务书】T-002 补充发布说明\n项目目录：/opt/example/project\n分区：demo\n所属主线：M-001 · 文档发布\n下一步：承接自 T-001 验收通过\n\n目标与范围\n（未填写）\n\n验收清单\n1. [ ] 承接 T-001 交付物完成本阶段目标\n2. [ ] 整理产出并提交人工验收\n\n执行约定（通过 agentboard MCP 回写，不要自行结项）\n1. 先调用 task_list 确认上面的任务编号和状态。返工、修正或补充请沿用原 task_id，禁止用 force_new 另建卡。\n2. 对「待开始」或「进行中」的任务，用 task_upsert 传入 task_id、cwd 和 platform 登记开工或上报进度。用 check_items（序号或条款原文）勾选清单，add_artifacts 登记产物，next_step 写下一步。\n3. 完成后调用 task_submit_review 提交 summary、artifacts、verification（已跑的检查与未覆盖项），交由人工验收。\n4. 任务进入「待验收」后，不得用 task_upsert 改回进行中。用户在对话中要求修改时，改完直接对原 task_id 调用 task_submit_review 补交最新摘要、产物与验证，或请用户先打回原卡。被打回后按打回原因继续。\n",
+        "progress_done": 0,
+        "progress_total": 2,
+        "latest_review_note": "- 2026-12-23 01:22 [用户 接力建卡] 承接自 T-001 验收通过"
+      }
+    ],
+    "warnings": []
+  }
+}

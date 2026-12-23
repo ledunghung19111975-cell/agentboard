@@ -1,3 +1,5 @@
+//go:build appapi
+
 // Package appapi 是原生 Mac App 与 Go 引擎之间的短命 JSON 协议层。
 // 只有带 appapi 构建标签的 Helper 二进制（AgentBoard.app/Contents/Helpers/agentboard）才注册这个入口；
 // 公共 CLI/MCP 二进制默认不编入它，避免非 TTY 进程绕过人工验收闸门。
@@ -124,6 +126,8 @@ func requireSHA(expected string) error {
 
 func (s *Server) dispatch(op string, params json.RawMessage) (any, error) {
 	switch op {
+	case "set_main", "main_create", "main_edit", "main_finish", "main_reopen", "main_timeline":
+		return s.mainOperation(op, params)
 	case "snapshot":
 		return s.opSnapshot(params)
 	case "resolve_zone":
@@ -175,6 +179,9 @@ type SectionJSON struct {
 
 // TaskJSON 是完整任务对象：模型全部字段 + 指纹 + 任务书 + 进度与最近记录。
 type TaskJSON struct {
+	MainID           string        `json:"main_id"`
+	MainTitle        string        `json:"main_title"`
+	FromTaskID       string        `json:"from_task_id"`
 	ID               string        `json:"id"`
 	Title            string        `json:"title"`
 	Zone             string        `json:"zone"`
@@ -214,6 +221,7 @@ func toTaskJSON(e board.Entry) TaskJSON {
 		extra = append(extra, SectionJSON{Title: sec.Title, Body: append([]string{}, sec.Body...)})
 	}
 	return TaskJSON{
+		MainID: t.MainID, MainTitle: e.MainTitle, FromTaskID: t.FromTaskID,
 		ID:               t.ID,
 		Title:            t.Title,
 		Zone:             t.Zone,
@@ -235,7 +243,7 @@ func toTaskJSON(e board.Entry) TaskJSON {
 		ExtraSections:    extra,
 		Preamble:         t.Preamble,
 		SHA256:           e.SHA256,
-		Brief:            t.Brief(),
+		Brief:            t.BriefWithContext(e.MainTitle),
 		ProgressDone:     done,
 		ProgressTotal:    total,
 		LatestReviewNote: t.LatestReviewNote(),
@@ -243,13 +251,14 @@ func toTaskJSON(e board.Entry) TaskJSON {
 }
 
 type SnapshotData struct {
-	Version      string     `json:"version"`
-	DataDir      string     `json:"data_dir"`
-	ConfigPath   string     `json:"config_path"`
-	ConfigExists bool       `json:"config_exists"`
-	Zones        []ZoneJSON `json:"zones"`
-	Tasks        []TaskJSON `json:"tasks"`
-	Warnings     []string   `json:"warnings"`
+	MainLines    []MainLineSummaryJSON `json:"main_lines"`
+	Version      string                `json:"version"`
+	DataDir      string                `json:"data_dir"`
+	ConfigPath   string                `json:"config_path"`
+	ConfigExists bool                  `json:"config_exists"`
+	Zones        []ZoneJSON            `json:"zones"`
+	Tasks        []TaskJSON            `json:"tasks"`
+	Warnings     []string              `json:"warnings"`
 }
 
 type ResolveZoneData struct {
@@ -282,7 +291,7 @@ func (s *Server) opSnapshot(raw json.RawMessage) (any, error) {
 	if p.IncludePaused != nil {
 		include = *p.IncludePaused
 	}
-	entries, warnings, err := s.b.ListEntries(board.Filter{IncludePaused: include})
+	entries, mains, warnings, err := s.b.SnapshotEntries(include)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +310,11 @@ func (s *Server) opSnapshot(raw json.RawMessage) (any, error) {
 			DenyRoots:  append([]string{}, z.DenyRoots...),
 		})
 	}
-	return SnapshotData{
+	lines := make([]MainLineSummaryJSON, 0, len(mains))
+	for _, m := range mains {
+		lines = append(lines, mainSummaryJSON(m))
+	}
+	return SnapshotData{MainLines: lines,
 		Version:      version.Version,
 		DataDir:      s.cfg.DataDir,
 		ConfigPath:   s.configPath,
@@ -332,6 +345,7 @@ func (s *Server) opResolveZone(raw json.RawMessage) (any, error) {
 }
 
 type createParams struct {
+	MainID     string   `json:"main_id"`
 	Title      string   `json:"title"`
 	ProjectDir string   `json:"project_dir"`
 	Zone       string   `json:"zone"`
@@ -350,7 +364,7 @@ func (s *Server) opCreate(raw json.RawMessage) (any, error) {
 	if strings.TrimSpace(p.ProjectDir) == "" {
 		return nil, model.E(model.CodeMissingField, "project_dir 必填")
 	}
-	e, err := s.b.CreateEntry(model.CreateInput{
+	e, err := s.b.CreateEntry(model.CreateInput{MainID: p.MainID,
 		Title:      p.Title,
 		Zone:       p.Zone,
 		ProjectDir: p.ProjectDir,
@@ -418,9 +432,10 @@ func (s *Server) opSubmit(raw json.RawMessage) (any, error) {
 }
 
 type acceptParams struct {
-	ID             string `json:"id"`
-	ExpectedSHA256 string `json:"expected_sha256"`
-	ConfirmID      string `json:"confirm_id"`
+	FollowUp       *board.FollowUpInput `json:"follow_up"`
+	ID             string               `json:"id"`
+	ExpectedSHA256 string               `json:"expected_sha256"`
+	ConfirmID      string               `json:"confirm_id"`
 }
 
 func (s *Server) opAccept(raw json.RawMessage) (any, error) {
@@ -442,10 +457,16 @@ func (s *Server) opAccept(raw json.RawMessage) (any, error) {
 	if err != nil || confirm != id {
 		return nil, model.E(model.CodeInvalidField, "confirm_id 与任务编号不一致")
 	}
-	if err := s.b.Accept(id, p.ExpectedSHA256); err != nil {
+	result, err := s.b.AcceptWithFollowUp(id, p.ExpectedSHA256, p.FollowUp)
+	if err != nil {
 		return nil, err
 	}
-	return SimpleResult{ID: id, Status: string(model.StatusDone)}, nil
+	out := AcceptResult{ID: id, Status: string(model.StatusDone), InheritedMainDropped: result.InheritedMainDropped}
+	if result.Spawned != nil {
+		task := toTaskJSON(*result.Spawned)
+		out.Spawned = &task
+	}
+	return out, nil
 }
 
 type rejectParams struct {
@@ -605,6 +626,7 @@ type editCheckParams struct {
 }
 
 type editParams struct {
+	MainID         *string           `json:"main_id"`
 	ID             string            `json:"id"`
 	ExpectedSHA256 string            `json:"expected_sha256"`
 	Title          string            `json:"title"`
@@ -621,7 +643,7 @@ func (s *Server) opEdit(raw json.RawMessage) (any, error) {
 	if err := requireSHA(p.ExpectedSHA256); err != nil {
 		return nil, err
 	}
-	in := model.EditInput{Title: p.Title, Goal: p.Goal, Next: p.Next}
+	in := model.EditInput{MainID: p.MainID, Title: p.Title, Goal: p.Goal, Next: p.Next}
 	for _, c := range p.Checklist {
 		in.Checklist = append(in.Checklist, model.CheckEditItem{SourceIndex: c.SourceIndex, Text: c.Text})
 	}

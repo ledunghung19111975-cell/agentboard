@@ -9,9 +9,17 @@
 - **历史归档只读视图**：顶栏时钟按钮或 `⌘⇧A` 打开「历史归档」面板（`860×580` Sheet），支持全部/已通过/已作废筛选、关键词搜索、键盘上下选择；右侧只读详情可打开 / 访达定位 / QuickLook 预览历史产物。`archive/done/` 只读不可变，无任何编辑或反归档入口。
 - **产物安全预览**：QuickLook 前必须先过 Go 引擎 `resolve_artifact` 七步校验 + 本地可执行/脚本/安装包风险检查，命中风险一律不预览不打开，降级为访达定位。
 - **开机自启**：基于 `SMAppService.mainApp` 的登录项开关（主窗口与 Popover 的 `···` 菜单）；注册后需在「系统设置 → 通用 → 登录项」批准。注意 ad-hoc 签名每次重编 CDHash 都会变，可能使已注册登录项失效——长期使用请按上文配置 `AGENTBOARD_SIGN_IDENTITY` 自签证书。
-- **实时自动刷新**：原生 `FSEventStream`（白名单仅监听 `tasks/T-*.md`、`archive/*/T-*.md` 与 `config.toml`，忽略 `.lock` 与 `.tmp`）+ 30 秒兜底。v1.3 的 Hook 感知在数据目录新增 `events.jsonl` 与 `hook_cursors/`，两者天然不在白名单内，不会触发多余刷新。
+- **实时自动刷新**：原生 `FSEventStream`（只放行 `tasks/`、`archive/done/`、`archive/paused/` 的规范任务文件，`mains/`、`archive/mains/` 的规范主线文件及 `config.toml`。忽略计数器、临时文件与锁）+ 30 秒兜底。v1.3 的 Hook 感知在数据目录新增 `events.jsonl` 与 `hook_cursors/`，两者天然不在白名单内，不会触发多余刷新。
 - **一键接入**：在终端运行 `agentboard enable` 即可把公共 CLI 的 MCP 与感知 Hook 托管接入 Claude Code / Codex / Antigravity / ZCode（`agentboard status` 体检、`disable` 撤回）；绝不要把本 App 内置的 `Contents/Helpers/agentboard` 写进任何客户端配置——`enable` 会自动拦截该路径。
 - **构建隔离**：`AgentBoard.app/Contents/Helpers/agentboard` 单独使用 `-tags appapi` 编译；公共 CLI/MCP（`~/.local/bin/agentboard`）默认不编入 `app-api`，保持非 TTY 验收闸门完整。
+
+## 长期主线与验收接力
+
+1. 主窗口默认只显示四列。点左上角侧栏按钮或按 `⌘⇧L` 展开 224pt 抽屉。选择全部任务、未归属卡或一条主线。收起抽屉后，画布上方仍可退出筛选。搜索支持主线编号和标题。
+2. 点「+ 主线」打开 440pt 表单。填标题，选择分区允许的项目目录，目标可留空。编辑时目录只读。点「新建下一步子卡」会预填主线和目录，也可以在现有活跃卡详情里改绑或解绑。
+3. 选中主线后，右侧显示已完成、作废、活跃及暂停阶段。点击历史节点原地查看只读详情，支持 QuickLook 和访达定位。按 Esc 返回阶段链，再按一次收起详情。完结主线保留子卡，需要时可重新激活。
+4. 点击通过后，可直接确认归档，也可勾选「顺手建下一步任务」。填标题并选择待开始或先暂缓。主窗口还能选责任方、主线及是否复制任务书。新卡继承源卡目录，成功后自动选中。Popover 只显示接力开关、标题与去向，按 Esc 先取消表单，再按关闭。
+5. 主窗口和 Popover 两处 `···` 菜单共用「顶栏显示『待开始』计数」设置。默认关闭时，仅有待开始卡的系统菜单栏显示灰色「看板 0」。打开工作区仍会看到实际待开始数。主线与暂停卡均不占顶栏提醒。
 
 ## 环境要求
 
@@ -28,6 +36,8 @@
 ```sh
 # 1. 运行纯 CLT 无 XCTest 逻辑测试
 bash macos/Tests/run_tests.sh
+swiftc -typecheck -swift-version 5 -target "$(uname -m)-apple-macosx14.2" \
+  macos/Sources/Core/*.swift macos/Sources/UI/*.swift
 
 # 2. 构建并安装到 ~/Applications/AgentBoard.app（默认 ad-hoc 签名；若 ~/.local/bin/agentboard 已存在会同步重编无 app-api 的公共 CLI）
 bash macos/build.sh

@@ -69,6 +69,25 @@ func testModelsFromRealFixtures() async {
         } else {
             expect(false, "缺少 T-002")
         }
+        expect(snap.mainLines.isEmpty && snap.tasks.allSatisfy { $0.mainId.isEmpty && $0.fromTaskId.isEmpty }, "旧版快照兼容")
+        let latest = try loadEnvelope("snapshot_main.json", as: Snapshot.self)
+        let chain = try loadEnvelope("main_timeline.json", as: MainLineTimeline.self)
+        let outcome = try loadEnvelope("accept_follow_up.json", as: AcceptOutcome.self)
+        expect(latest.mainLines == [chain.main] && chain.main.doneCount == 1 && chain.main.todoCount == 1, "阶段计数与快照一致")
+        expect(outcome.spawned == latest.tasks.first && outcome.spawned?.fromTaskId == chain.historyTasks.first?.id &&
+               chain.activeTasks == latest.tasks && !outcome.inheritedMainDropped, "接力来源与归档一致")
+        expect(BoardLogic.filter(latest.tasks, mainFilter: .main("M-001"), query: "文档发布").count == 1 &&
+               BoardLogic.filter(latest.tasks, query: "m-001").count == 1 &&
+               BoardLogic.filter(latest.tasks, mainFilter: .unassigned).isEmpty, "主线筛选与搜索")
+        expect(BoardLogic.badge(snapshot: latest, error: nil).text == "看板 0" &&
+               BoardLogic.badge(snapshot: latest, error: nil, showTodoInBadge: true).text == "待开始 1", "主线不计入菜单栏")
+        var relay = FollowUpDraft()
+        expect(relay.parameters == nil && relay.valid, "默认直接通过")
+        relay.enabled = true
+        expect(!relay.valid && relay.parameters?["main_id"] == nil, "接力必填标题且默认继承")
+        relay.title = "第二棒"
+        relay.mainId = ""
+        expect(relay.valid && relay.parameters?["main_id"] as? String == "", "显式独立卡")
         let rz = try loadEnvelope("resolve_zone.json", as: ResolveZoneResult.self)
         expect(rz.zone == "personal" && rz.resolvedDir == "/opt/example/demo", "resolve_zone 夹具")
 
@@ -109,7 +128,24 @@ func testBadgeFiveStates() {
     let empty = BoardLogic.badge(snapshot: mkSnapshot([]), error: nil)
     expect(empty.text == "看板 0" && empty.color == .gray && !empty.isError, "空看板灰色")
     let todo = BoardLogic.badge(snapshot: mkSnapshot([mkTask("T-001", "甲", BoardStatus.todo)]), error: nil)
-    expect(todo.text == "待开始 1" && todo.color == .normal, "仅待开始")
+    expect(todo.text == "看板 0" && todo.color == .gray, "仅待开始时默认安静")
+    for show in [false, true] {
+        let paused = mkTask("T-004", "暂缓", BoardStatus.paused)
+        let waiting = mkTask("T-001", "待办", BoardStatus.todo)
+        let current = mkTask("T-002", "执行", BoardStatus.doing)
+        let pending = mkTask("T-003", "验收", BoardStatus.review)
+        let cases: [([TaskItem], String)] = [
+            ([], "看板 0"), ([paused], "看板 0"), ([waiting, paused], show ? "待开始 1" : "看板 0"),
+            ([current, waiting], "进行中 1"), ([pending, waiting, paused], "待验 1 · 进行中 0"),
+            ([pending, current, waiting, paused], "待验 1 · 进行中 1")
+        ]
+        for (tasks, text) in cases {
+            expect(BoardLogic.badge(snapshot: mkSnapshot(tasks), error: nil, showTodoInBadge: show).text == text,
+                   "待开始计数开关 \(show) · \(text)")
+        }
+        expect(BoardLogic.badge(snapshot: nil, error: AppError(code: "IO", message: "", hint: nil),
+                                showTodoInBadge: show).isError, "异常始终优先")
+    }
     let doing = BoardLogic.badge(snapshot: mkSnapshot([
         mkTask("T-001", "甲", BoardStatus.doing), mkTask("T-002", "乙", BoardStatus.doing),
         mkTask("T-003", "丙", BoardStatus.todo),
@@ -160,6 +196,46 @@ func testGroupsColumnsFilter() {
     }
 }
 
+func testPopoverDismissPolicy() {
+    print("== Popover 自动收起 ==")
+    let popover = CGRect(x: -500, y: 300, width: 380, height: 250)
+    let child = CGRect(x: -130, y: 350, width: 100, height: 80)
+    let button = CGRect(x: -360, y: 550, width: 100, height: 24)
+    func dismiss(_ x: CGFloat, _ y: CGFloat, tracking: Bool = false) -> Bool {
+        PopoverDismissPolicy.shouldDismissOnClick(clickPoint: CGPoint(x: x, y: y),
+                                                 popoverFrames: [popover, child],
+                                                 statusButtonFrame: button, isMenuTracking: tracking)
+    }
+    expect(dismiss(20, 400), "点外部收起（跨屏）")
+    expect(!dismiss(-300, 400), "点 Popover 内部不收起")
+    expect(!dismiss(-50, 400), "点伸出 Popover 的子窗口不收起")
+    expect(!dismiss(-300, 560), "点状态栏按钮交给 togglePopover")
+    expect(!dismiss(20, 400, tracking: true), "菜单追踪中点外部不收起")
+    expect(PopoverDismissPolicy.shouldDismissOnClick(clickPoint: .zero, popoverFrames: [popover],
+                                                     statusButtonFrame: nil, isMenuTracking: false),
+           "状态栏按钮暂不可用时仍能点外部收起")
+    expect(PopoverDismissPolicy.shouldDismissOnResignActive(isShown: true, isMenuTracking: false),
+           "App 失活时收起已显示的 Popover")
+    expect(!PopoverDismissPolicy.shouldDismissOnResignActive(isShown: true, isMenuTracking: true),
+           "菜单追踪中 App 失活不收起")
+    expect(!PopoverDismissPolicy.shouldDismissOnResignActive(isShown: false, isMenuTracking: false),
+           "App 失活时不重复关闭")
+
+    var policy = PopoverDismissPolicy()
+    policy.beginMenuTracking()
+    policy.beginMenuTracking()
+    expect(!policy.didResignActive(isShown: true), "切走应用时先保护菜单")
+    expect(!policy.endMenuTracking(isShown: true, isAppActive: false) && policy.isMenuTracking,
+           "子菜单结束继续保护父菜单")
+    expect(policy.endMenuTracking(isShown: true, isAppActive: false) && !policy.isMenuTracking,
+           "最后一层菜单结束后仍失活才收起")
+    policy.beginMenuTracking()
+    _ = policy.didResignActive(isShown: true)
+    expect(!policy.endMenuTracking(isShown: true, isAppActive: true), "菜单结束前已回到应用不收起")
+    policy.beginMenuTracking()
+    expect(!policy.endMenuTracking(isShown: true, isAppActive: false), "前一次失活不影响下次菜单")
+}
+
 func testWatchFilter() {
     print("== FSEvent 白名单 ==")
     let dataDir = "/opt/example/data"
@@ -168,9 +244,15 @@ func testWatchFilter() {
         "\(dataDir)/tasks/T-001.md",
         "\(dataDir)/archive/done/T-002.md",
         "\(dataDir)/archive/paused/T-003.md",
-        config,
+        "\(dataDir)/mains/M-001.md", "\(dataDir)//archive/mains/M-1000.md",
+        "\(dataDir)/archive/mains/M-001.md", config,
     ]
     let ignored = [
+        "\(dataDir)/main_counter.txt", "\(dataDir)/mains/M-draft.md",
+        "\(dataDir)/tasks/M-001.md", "\(dataDir)/archive/mains/T-001.md",
+        "\(dataDir)/mains/.M-001.md.tmp", "\(dataDir)/mains/sub/M-001.md",
+        "\(dataDir)/mains/M-000.md", "\(dataDir)/tasks/T-0001.md", "\(dataDir)/tasks/T-01.md",
+        "\(dataDir)/tasks/T-９９９.md", "\(dataDir)/tasks/T-99999999999999999999.md",
         "\(dataDir)/.lock",
         "\(dataDir)/counter.txt",
         "\(dataDir)/tasks/T-001.md.tmp",
@@ -195,6 +277,8 @@ func testSnapshotGate() {
     gate.noteMutation()
     let first = gate.finishSnapshot(startVersion: v0 ?? 0)
     expect(!first.apply && !first.reloadAgain, "写操作之后返回的旧快照必须丢弃")
+    let duringAccept = gate.beginSnapshot(isMutating: true)
+    expect(duringAccept == nil && !gate.isLoading, "验收写盘到回包之间的刷新不能抢先移除源卡")
     let v1 = gate.beginSnapshot()
     expect(v1 == 1, "版本号随写操作推进", "实际 \(String(describing: v1))")
     let second = gate.finishSnapshot(startVersion: v1 ?? 0)
@@ -352,6 +436,7 @@ enum SmokeTestMain {
         await testModelsFromRealFixtures()
         testBadgeFiveStates()
         testGroupsColumnsFilter()
+        testPopoverDismissPolicy()
         testWatchFilter()
         testSnapshotGate()
         await testEngineClient()

@@ -9,9 +9,13 @@ final class InlineActionDraft: ObservableObject {
     @Published var rejectReason: String = ""
     @Published var copyAfterReject: Bool = true
 
-    func beginAccept(_ id: String) {
+    @Published var followUp = FollowUpDraft()
+    var isEditing: Bool { acceptingTaskID != nil || rejectingTaskID != nil }
+
+    func beginAccept(_ task: TaskItem) {
+        followUp = FollowUpDraft(owner: task.owner.isEmpty ? "用户" : task.owner)
         rejectingTaskID = nil
-        acceptingTaskID = id
+        acceptingTaskID = task.id
     }
 
     func beginReject(_ id: String) {
@@ -22,6 +26,7 @@ final class InlineActionDraft: ObservableObject {
     }
 
     func cancel() {
+        followUp = FollowUpDraft()
         acceptingTaskID = nil
         rejectingTaskID = nil
         rejectReason = ""
@@ -46,14 +51,6 @@ struct PopoverView: View {
 
     private var reviewCount: Int {
         activeTasks.filter { $0.status == BoardStatus.review }.count
-    }
-
-    private var doingCount: Int {
-        activeTasks.filter { $0.status == BoardStatus.doing }.count
-    }
-
-    private var todoCount: Int {
-        activeTasks.filter { $0.status == BoardStatus.todo }.count
     }
 
     private var hasTasks: Bool {
@@ -88,6 +85,12 @@ struct PopoverView: View {
         .frame(width: StatusBarController.popoverWidth)
         .frame(maxHeight: 520)
         .background(.ultraThinMaterial)
+        .onChange(of: activeTasks) { previous, current in
+            guard let id = draft.acceptingTaskID ?? draft.rejectingTaskID else { return }
+            let before = previous.first { $0.id == id }
+            let after = current.first { $0.id == id }
+            if after?.status != BoardStatus.review || before?.sha256 != after?.sha256 { draft.cancel() }
+        }
     }
 
     // MARK: - 顶部 40pt 轻标题栏
@@ -126,7 +129,7 @@ struct PopoverView: View {
     @ViewBuilder
     private var headerCapsule: some View {
         let hasReview = reviewCount > 0
-        let text = headerCapsuleText(hasReview: hasReview)
+        let text = BoardLogic.badge(snapshot: store.snapshot, error: store.loadError, showTodoInBadge: true).text
         let tint: Color = hasReview ? Theme.accentReview : Theme.accentPrimary
         HStack(spacing: 6) {
             Circle().fill(tint).frame(width: 6, height: 6)
@@ -137,14 +140,6 @@ struct PopoverView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(Capsule().fill(hasReview ? Theme.accentReviewSoft : Theme.subtleBg))
-    }
-
-    private func headerCapsuleText(hasReview: Bool) -> String {
-        var parts: [String] = []
-        if reviewCount > 0 { parts.append("\(reviewCount) 待验收") }
-        if doingCount > 0 { parts.append("\(doingCount) 进行中") }
-        if !hasReview && todoCount > 0 { parts.append("\(todoCount) 待开始") }
-        return parts.joined(separator: " · ")
     }
 
     private func iconButton(_ symbol: String, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -353,6 +348,14 @@ struct PopoverView: View {
                 .multilineTextAlignment(.leading)
             TaskProgressBar(done: task.progressDone, total: task.progressTotal)
             if isReview {
+                if !task.next.isEmpty {
+                    Text(task.next)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(task.next)
+                }
                 reviewActions(task)
             } else {
                 plainFooter(task)
@@ -377,6 +380,7 @@ struct PopoverView: View {
         .shadow(color: Color.black.opacity(0.06), radius: 1.5, x: 0, y: 1)
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .onTapGesture {
+            guard draft.acceptingTaskID != task.id, draft.rejectingTaskID != task.id else { return }
             onSelectTask(task.id)
         }
     }
@@ -406,7 +410,7 @@ struct PopoverView: View {
             }
             Spacer()
             Button {
-                draft.beginAccept(task.id)
+                draft.beginAccept(task)
             } label: {
                 Label("通过", systemImage: "checkmark")
                     .font(.system(size: 11, weight: .semibold))
@@ -491,33 +495,23 @@ struct PopoverView: View {
     @ViewBuilder
     private func inlineForms(_ task: TaskItem, isReview: Bool) -> some View {
         if isReview && draft.acceptingTaskID == task.id {
-            HStack(spacing: 8) {
-                Text("确认验收通过 \(task.id)？归档后编号不回收。")
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.accentReview)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                Button("取消") { draft.cancel() }
-                    .font(.system(size: 11))
-                    .buttonStyle(.plain)
-                    .foregroundColor(Theme.textSecondary)
-                    .disabled(store.isBusy)
-                Button {
-                    let id = task.id
-                    store.accept(task: task, confirmId: id) { ok in
-                        if ok { draft.cancel() }
+            VStack(alignment: .leading, spacing: 7) {
+                FollowUpFields(draft: $draft.followUp, task: task, mains: [], compact: true)
+                HStack(spacing: 8) {
+                    Text("\(task.id) 将归档").font(.caption).foregroundColor(Theme.accentReview)
+                    Spacer()
+                    Button("取消") { draft.cancel() }
+                    Button(draft.followUp.enabled ? "通过并建下一步" : "确认归档") {
+                        store.acceptTask(id: task.id, sha: task.sha256, followUp: draft.followUp) { _ in
+                            if draft.acceptingTaskID == task.id { draft.cancel() }
+                        }
                     }
-                } label: {
-                    Text("确认验收")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accentPrimary))
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!draft.followUp.valid)
                 }
-                .buttonStyle(.plain)
-                .disabled(store.isBusy)
+                .controlSize(.small)
             }
+            .disabled(store.isBusy)
             .padding(8)
             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accentReviewSoft))
         }
@@ -595,6 +589,7 @@ struct PopoverView: View {
     /// ··· 原生 Menu：系统自动定位，绝不裁剪。
     private var moreMenu: some View {
         Menu {
+            Toggle("顶栏显示「待开始」计数", isOn: $store.showTodoInBadge)
             Button("复制 MCP 配置") { onCopyMCPConfig() }
             Divider()
             Button {

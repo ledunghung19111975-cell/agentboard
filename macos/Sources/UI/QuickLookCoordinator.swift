@@ -55,6 +55,16 @@ final class QuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDataSo
 // 没有待预览内容（hasPreview == false）时不接管，空格键不会弹出空面板。
 @MainActor
 final class QuickLookWindow: NSWindow {
+    // 未聚焦输入框时 SwiftUI 子树可能收不到 onExitCommand。
+    var handleInspectorEscape: (() -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           handleInspectorEscape?() == true { return }
+        super.sendEvent(event)
+    }
+
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
         QuickLookCoordinator.shared.hasPreview
     }

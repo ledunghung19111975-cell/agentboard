@@ -55,7 +55,9 @@ func schema(required []string, props map[string]any) map[string]any {
 	return map[string]any{"type": "object", "properties": props, "required": required}
 }
 
-// toolDefinitions 声明三个工具。MCP 刻意不提供结项、打回、暂停与作废，这些只留给人类终端。
+const forceNewRule = "force_new=true 仅用于核对候选后确认完全独立的并行新任务，严禁用于已有待验收或进行中任务的返工或补充。"
+
+// toolDefinitions 声明 MCP 工具。结项、打回、暂停与作废仅限人工操作。
 // autoZone 决定 task_list 的 cwd 是否必填：固定分区下可以省略，传了仍会校验。
 func toolDefinitions(autoZone bool) []toolDef {
 	listRequired := []string{}
@@ -79,10 +81,10 @@ func toolDefinitions(autoZone bool) []toolDef {
 		},
 		{
 			Name: "task_upsert",
-			Description: "登记开工或上报进度：勾选验收清单、登记产物、写下一步。task_id 留空表示新建任务，" +
-				"需要同时满足 cross_session 或 needs_review 为 true，且 cwd 应优先传具体子项目目录；" +
-				"同目录已有活跃任务时默认返回候选列表防重复，确认属于其中一项请带 task_id 重调，确认是另一项独立任务可传 force_new=true 建新卡。" +
-				"任务处于「待验收」时不能修改（返回 ALREADY_PENDING_REVIEW），补充说明请用 task_submit_review。",
+			Description: "登记开工或上报进度，勾选清单、登记产物、写下一步。待开始或进行中任务请带原 task_id。" +
+				"待验收任务拒绝上报进度（ALREADY_PENDING_REVIEW），返工后请直接对原 task_id 调用 task_submit_review。" +
+				"task_id 留空表示新建，须传 cross_session=true 或 needs_review=true。cwd 优先传具体子项目目录，同目录已有活跃任务时默认返回候选。" +
+				forceNewRule,
 			InputSchema: schema([]string{"cwd"}, map[string]any{
 				"cwd":             strProp("项目目录的绝对路径（优先传具体子项目目录），每次调用必填"),
 				"task_id":         strProp("要更新的任务编号（如 T-003），先调用 task_list 确认；留空表示新建"),
@@ -95,14 +97,15 @@ func toolDefinitions(autoZone bool) []toolDef {
 				"checklist":       strArrayProp("新建时的验收清单，2~5 条条款"),
 				"cross_session":   boolProp("新建时：这项工作需要跨会话继续"),
 				"needs_review":    boolProp("新建时：这项工作完成后需要人工验收"),
-				"force_new":       boolProp("新建时：已核对同目录 candidates 确认属于另一项独立任务时传 true 放行建新卡；默认 false 先返回候选防重复"),
+				"main_id":         strProp("task_list 返回的本区推进中主线编号。仅建卡或为尚未绑定的卡补充，空值保留原绑定，禁止改绑或解绑"),
+				"force_new":       boolProp("默认 false，先核对同目录 candidates。" + forceNewRule + "标题引用同目录待验收编号时仍会跳过建卡。"),
 				"note":            strProp("进度备注，不超过 200 字，写入验收与打回记录"),
 			}),
 		},
 		{
 			Name: "task_submit_review",
-			Description: "完成工作后提交人工验收：任务转为「待验收」并交还用户，等待人工在终端验收。" +
-				"MCP 不提供结项工具，不要自行结项。任务已是「待验收」时重复调用会幂等追加新的产物与验证说明。",
+			Description: "完成工作后提交人工验收，任务转为「待验收」并交还用户，不得自行结项。" +
+				"待验收任务返工或补充后，直接对原 task_id 重复调用，禁止用 force_new 另建卡。每次补交会刷新摘要、合并去重产物并追加验证记录。",
 			InputSchema: schema([]string{"cwd", "task_id", "summary", "verification"}, map[string]any{
 				"cwd":          strProp("工作目录的绝对路径，每次调用必填"),
 				"task_id":      strProp("任务编号，如 T-003"),
@@ -134,6 +137,7 @@ type listArgs struct {
 }
 
 type upsertArgs struct {
+	MainID       string   `json:"main_id"`
 	CWD          string   `json:"cwd"`
 	TaskID       string   `json:"task_id"`
 	ExpectedSHA  string   `json:"expected_sha256"`
@@ -251,14 +255,14 @@ func (s *server) toolList(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	views, err := scope.List(in)
+	views, mains, err := scope.ListWithMains(in)
 	if err != nil {
 		return nil, err
 	}
 	if views == nil {
 		views = []board.TaskView{}
 	}
-	return map[string]any{"zone": scope.ZoneName(), "tasks": views}, nil
+	return map[string]any{"zone": scope.ZoneName(), "tasks": views, "main_lines": mains}, nil
 }
 
 func (s *server) toolUpsert(raw json.RawMessage) (any, error) {
@@ -266,7 +270,7 @@ func (s *server) toolUpsert(raw json.RawMessage) (any, error) {
 	if err := decodeInto(raw, &a); err != nil {
 		return nil, err
 	}
-	in := board.UpsertInput{
+	in := board.UpsertInput{MainID: a.MainID,
 		TaskID:       a.TaskID,
 		ExpectedSHA:  a.ExpectedSHA,
 		Platform:     a.Platform,
