@@ -887,3 +887,591 @@ func TestMainContextAndAcceptedNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestParseAcceptCommand(t *testing.T) {
+	cases := []struct {
+		prompt      string
+		wantID      string
+		wantFollow  bool
+		wantMatched bool
+	}{
+		{"通过：", "", false, true},
+		{"通过:", "", false, true},
+		{"  通过 ：  接着补齐安全兜底分支", "", true, true},
+		{"通过:继续做下一步", "", true, true},
+		{"通过 T-024", "T-024", false, true},
+		{"通过 t-24  \n ", "T-024", false, true},
+		{"通过\u3000T-024：继续做清单调整", "T-024", true, true},
+		{"通过 T-024:", "T-024", false, true},
+		{"通过 T-024:   ", "T-024", false, true},
+		{"通过 T-024：第一步\n第二步", "T-024", true, true},
+		// 冒号后紧跟编号按显式编号严格解析，绝不退回无编号自动匹配
+		{"通过：T-024", "T-024", false, true},
+		{"通过：\nT-024", "T-024", false, true},
+		{"通过:\u00a0t-24：继续", "T-024", true, true},
+		{"通过：\r\nt-000", "", false, false},
+		{"通过：\nT-024 的日志", "", false, false},
+		{"通过：【T-999】", "", false, false},
+		{"通过：_T-999_", "", false, false},
+		{"通过：__t-42__", "", false, false},
+		{"通过：继续核对 GPT-5 的结果", "", true, true},
+		{"通过：请验收 t-24", "", false, false},
+		{"通过 T-024：接着处理 T-025", "T-024", true, true},
+		{"通过：t-24  ", "T-024", false, true},
+		{"通过：T-024：继续做下一项", "T-024", true, true},
+		{"通过：T-024 的日志", "", false, false},
+		{"通过：T-000", "", false, false},
+		// 仅剥离单个命令分隔冒号，双冒号时保留正文里的第二个冒号
+		{"通过：:", "", true, true},
+		{"通过:：", "", true, true},
+		// 以下自然语言或模糊表述绝不能误触发不可逆归档
+		{"通过", "", false, false},
+		{"通过。", "", false, false},
+		{"通过了", "", false, false},
+		{"通过了，继续做下一个", "", false, false},
+		{"通过 CLI 跑一下测试", "", false, false},
+		{"通过这个方法改一下", "", false, false},
+		{"通过 T-024 的日志查一下原因", "", false, false},
+		{"通过 T-024\n帮我看看哪里漏了", "", false, false},
+		{"通过 T-024 T-025", "", false, false},
+		{"通过 T-000：非法编号", "", false, false},
+		{"通过 T-abc：非法编号", "", false, false},
+		{"请通过：T-024", "", false, false},
+		{"打回：不是通过", "", false, false},
+	}
+	for _, tc := range cases {
+		id, follow, matched := parseAcceptCommand(tc.prompt)
+		if id != tc.wantID || follow != tc.wantFollow || matched != tc.wantMatched {
+			t.Errorf("parseAcceptCommand(%q) = (%q, %v, %v), want (%q, %v, %v)",
+				tc.prompt, id, follow, matched, tc.wantID, tc.wantFollow, tc.wantMatched)
+		}
+	}
+}
+
+func TestUserPromptAcceptCommand(t *testing.T) {
+	e := newHookEnv(t)
+	// 数据目录 tasks 尚不存在时不预建空目录，并给出友好提示（无编号与带编号两条分支）
+	outEmpty := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac0","cwd":"`+e.personal+`","prompt":"通过：继续"}`)
+	if !strings.Contains(outEmpty, "没有「待验收」任务") {
+		t.Fatalf("空目录应提示无待验收任务：%s", outEmpty)
+	}
+	outEmptyID := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac0","cwd":"`+e.personal+`","prompt":"通过 T-999"}`)
+	if !strings.Contains(outEmptyID, "未在当前分区找到可验收的任务 T-999") {
+		t.Fatalf("空目录带编号应提示未找到：%s", outEmptyID)
+	}
+	if _, err := os.Stat(filepath.Join(e.dataDir, store.DirTasks)); !os.IsNotExist(err) {
+		t.Fatalf("空目录执行口令验收不应预建 tasks 目录：%v", err)
+	}
+
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := board.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := b.Create(model.CreateInput{Title: "上一阶段交付", ProjectDir: e.personal, Checklist: []string{"条款一", "条款二"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.StartEntry(t1.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	// 仅有进行中任务时，无编号与带编号均不得归档
+	outDoingNoID := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过：继续"}`)
+	if !strings.Contains(outDoingNoID, "没有「待验收」任务") {
+		t.Fatalf("仅有进行中任务时无编号通过应提示无待验收：%s", outDoingNoID)
+	}
+	outDoing := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 `+t1.ID+`"}`)
+	if !strings.Contains(outDoing, "不是「待验收」") {
+		t.Fatalf("进行中任务不应被口令归档：%s", outDoing)
+	}
+	if _, err := b.SubmitEntry(t1.ID, "", model.SubmitInput{Summary: "完成", Verification: "已测"}); err != nil {
+		t.Fatal(err)
+	}
+	// 初始化本会话与同目录另一会话游标
+	_ = e.run(ProviderCodex, "", `{"hook_event_name":"SessionStart","session_id":"ac1","cwd":"`+e.personal+`"}`)
+	_ = e.run(ProviderClaude, "", `{"hook_event_name":"SessionStart","session_id":"ac-peer","cwd":"`+e.personal+`"}`)
+
+	// 显式编号前的换行不能让唯一的待验收卡被当成目标。
+	if out := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过：_T-999_"}`); out != "" {
+		t.Fatal("带格式的编号不能触发无编号验收", out)
+	}
+	missing := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过：\nT-999"}`)
+	if got, _, err := b.Get(t1.ID); err != nil || got.Status != model.StatusReview || !strings.Contains(missing, "未在当前分区找到可验收的任务 T-999") {
+		t.Fatalf("编号不匹配时不得归档当前卡：%s，%v", missing, err)
+	}
+
+	// 单卡「通过：继续做下一步」自动归档并提示建新卡，同时不污染归档正文
+	outAccept := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过：接着补齐下一分支"}`)
+	if !strings.Contains(outAccept, "已按用户口令自动验收通过并归档 "+t1.ID) || !strings.Contains(outAccept, "请继续处理用户随后的新请求") {
+		t.Fatalf("应返回验收通过与续作指引：%s", outAccept)
+	}
+	if _, _, err := b.Get(t1.ID); err == nil {
+		t.Fatalf("归档后活跃目录不应再存在 %s", t1.ID)
+	}
+	donePath := filepath.Join(e.dataDir, store.DirArchiveDone, t1.ID+".md")
+	doneData, err := os.ReadFile(donePath)
+	if err != nil {
+		t.Fatalf("归档目录应存在 %s：%v", t1.ID, err)
+	}
+	if strings.Contains(string(doneData), "接着补齐下一分支") {
+		t.Fatalf("归档正文不应混入下一任务需求文本：%s", string(doneData))
+	}
+	archived, err := model.UnmarshalTask(doneData, t1.ID)
+	if err != nil || archived.Status != model.StatusDone || !strings.Contains(archived.LatestReviewNote(), "通过口令验收") {
+		t.Fatalf("归档内容不符合预期：status=%v note=%q err=%v", archived.Status, archived.LatestReviewNote(), err)
+	}
+	// 校验 events.jsonl 写入内容及同目录另一会话收到的通知
+	evList, err := events.OpenLog(e.dataDir).ReadAll()
+	if err != nil || len(evList) == 0 {
+		t.Fatalf("应写入验收事件：%v %v", evList, err)
+	}
+	lastEv := evList[len(evList)-1]
+	if lastEv.Type != events.TypeAccepted || lastEv.TaskID != t1.ID || lastEv.Reason != "对话口令验收" {
+		t.Fatalf("事件内容不符合预期：%+v", lastEv)
+	}
+	outPeer := e.run(ProviderClaude, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac-peer","cwd":"`+e.personal+`","prompt":"看看进度"}`)
+	if !strings.Contains(outPeer, t1.ID) || !strings.Contains(outPeer, "对话口令验收") {
+		t.Fatalf("同目录另一会话应收到验收通知：%s", outPeer)
+	}
+
+	// 已归档、已暂停、不存在编号均应拒绝且提示未找到
+	outAlreadyDone := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 `+t1.ID+`"}`)
+	if !strings.Contains(outAlreadyDone, "未在当前分区找到可验收的任务 "+t1.ID) {
+		t.Fatalf("已归档卡不应重复归档：%s", outAlreadyDone)
+	}
+	outMissing := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 T-999"}`)
+	if !strings.Contains(outMissing, "未在当前分区找到可验收的任务 T-999") {
+		t.Fatalf("不存在编号应报未找到：%s", outMissing)
+	}
+	tPaused, err := b.Create(model.CreateInput{Title: "暂停中的卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Pause(tPaused.ID, "", "暂缓", "下周"); err != nil {
+		t.Fatal(err)
+	}
+	outPaused := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 `+tPaused.ID+`"}`)
+	if !strings.Contains(outPaused, "未在当前分区找到可验收的任务 "+tPaused.ID) {
+		t.Fatalf("已暂停任务不应被口令归档：%s", outPaused)
+	}
+
+	// 下一轮普通输入：不应重复投递刚才自触发的验收事件
+	if outNext := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"继续"}`); outNext != "" {
+		t.Fatalf("自触发通过后下一轮不应重复刷屏：%s", outNext)
+	}
+
+	// 同目录多张待验收卡：无编号「通过：」绝不猜测；指定编号「通过 T-xxx」与「通过 T-xxx：<下一步>」分别精准归档
+	t2, err := b.Create(model.CreateInput{Title: "第二张卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3, err := b.Create(model.CreateInput{Title: "第三张卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t4, err := b.Create(model.CreateInput{Title: "第四张卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{t2.ID, t3.ID, t4.ID} {
+		if _, err := b.StartEntry(id, "", board.ProgressInput{Platform: "Claude"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.SubmitEntry(id, "", model.SubmitInput{Summary: "ok", Verification: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outAmb := e.run(ProviderClaude, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac2","cwd":"`+e.personal+`","prompt":"通过：继续"}`)
+	if !strings.Contains(outAmb, "多个「待验收」任务") || !strings.Contains(outAmb, t2.ID) || !strings.Contains(outAmb, t3.ID) {
+		t.Fatalf("多张待验收卡必须拒绝猜测并列号提示：%s", outAmb)
+	}
+	// 「通过：T-999」冒号接不存在编号绝不退回无编号自动匹配误归档其他卡
+	outColonWrongID := e.run(ProviderClaude, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac2","cwd":"`+e.personal+`","prompt":"通过：T-999"}`)
+	if !strings.Contains(outColonWrongID, "未在当前分区找到可验收的任务 T-999") {
+		t.Fatalf("通过：T-999 应按显式编号严格报错：%s", outColonWrongID)
+	}
+	// 「通过 T-004：做第五张」指定编号 + 续作
+	outExplicitFollow := e.run(ProviderClaude, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac2","cwd":"`+e.personal+`","prompt":"通过 `+t4.ID+`：继续做第五张"}`)
+	if !strings.Contains(outExplicitFollow, "已按用户口令自动验收通过并归档 "+t4.ID) || !strings.Contains(outExplicitFollow, "请继续处理用户随后的新请求") {
+		t.Fatalf("指定编号带续作应归档并输出续作指引：%s", outExplicitFollow)
+	}
+	if _, _, err := b.Get(t4.ID); err == nil {
+		t.Fatalf("%s 应已归档", t4.ID)
+	}
+	// 纯编号「通过 T-002」精准归档第二张卡（不带续作文案）
+	outPure := e.run(ProviderZcode, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac3","cwd":"`+e.personal+`","prompt":"通过 `+t2.ID+`"}`)
+	if !strings.Contains(outPure, "已按用户口令自动验收通过并归档 "+t2.ID) || strings.Contains(outPure, "请继续处理用户随后的新请求") {
+		t.Fatalf("纯编号通过应归档且不带多余续作文案：%s", outPure)
+	}
+	if _, _, err := b.Get(t2.ID); err == nil {
+		t.Fatalf("%s 应已归档", t2.ID)
+	}
+	if got3, _, err := b.Get(t3.ID); err != nil || got3.Status != model.StatusReview {
+		t.Fatalf("未指定的 %s 应仍留在待验收：%v %v", t3.ID, got3, err)
+	}
+
+	// 同号暂停残留冲突必须阻止归档
+	pausedDir := filepath.Join(e.dataDir, store.DirArchivePaused)
+	if err := os.MkdirAll(pausedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pausedDir, t3.ID+".md"), []byte("stale paused copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outConflict := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 `+t3.ID+`"}`)
+	if !strings.Contains(outConflict, "同时存在活跃和暂停副本") {
+		t.Fatalf("同号暂停残留应阻止自动归档：%s", outConflict)
+	}
+	if got3, _, err := b.Get(t3.ID); err != nil || got3.Status != model.StatusReview {
+		t.Fatalf("冲突拦截后 %s 应保持待验收：%v %v", t3.ID, got3, err)
+	}
+
+	// 跨区任务绝不泄露存在性
+	workTask, err := b.Create(model.CreateInput{Title: "工作区机密", ProjectDir: e.work, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.StartEntry(workTask.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SubmitEntry(workTask.ID, "", model.SubmitInput{Summary: "ok", Verification: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	outCross := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"ac1","cwd":"`+e.personal+`","prompt":"通过 `+workTask.ID+`"}`)
+	if !strings.Contains(outCross, "未在当前分区找到可验收的任务 "+workTask.ID) || strings.Contains(outCross, "工作区机密") {
+		t.Fatalf("跨区指定编号应统一报未找到且不泄密：%s", outCross)
+	}
+	if gotW, _, err := b.Get(workTask.ID); err != nil || gotW.Status != model.StatusReview {
+		t.Fatalf("跨区任务不得被归档：%v %v", gotW, err)
+	}
+}
+
+func TestPromptAcceptDoesNotSwallowConcurrentEvent(t *testing.T) {
+	e := newHookEnv(t)
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := board.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := b.Create(model.CreateInput{Title: "待口令验收卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.StartEntry(t1.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SubmitEntry(t1.ID, "", model.SubmitInput{Summary: "ok", Verification: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.run(ProviderCodex, "", `{"hook_event_name":"SessionStart","session_id":"conc-ac1","cwd":"`+e.personal+`"}`)
+
+	log := events.OpenLog(e.dataDir)
+	if err := log.Append(e.now, events.TypeRejected, "T-088", "并发打回卡", "personal", e.personal, "Codex", "补测"); err != nil {
+		t.Fatal(err)
+	}
+	// 持有目录锁，等 Hook 处理完已有通知，再让另一条事件抢在口令归档之前写入。
+	st, err := store.Open(e.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := events.CursorFilePath(e.dataDir, ProviderCodex, "conc-ac1")
+	before, err := log.LatestSeq()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan string, 1)
+	err = st.WithLock(func(*store.Tx) error {
+		go func() {
+			result <- e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"conc-ac1","cwd":"`+e.personal+`","prompt":"通过：继续做下一步"}`)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if seq, err := events.ReadCursor(cursor); err == nil && seq == before {
+				return log.Append(e.now, events.TypeRejected, "T-089", "锁内插队", "personal", e.personal, "Codex", "补测")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return fmt.Errorf("等待本轮通知扫描结束超时")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := <-result
+	if strings.Contains(out, "T-089") {
+		t.Fatal("插队事件不能出现在扫描已结束的本轮通知中", out)
+	}
+	next := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"conc-ac1","cwd":"`+e.personal+`","prompt":"继续"}`)
+	if !strings.Contains(next, "T-089") {
+		t.Fatal("归档时不能把插队的事件标成已读", next)
+	}
+	if !strings.Contains(out, "已按用户口令自动验收通过并归档 "+t1.ID) {
+		t.Fatalf("应返回自动通过确认：%s", out)
+	}
+	if !strings.Contains(out, "T-088") || !strings.Contains(out, "并发打回卡") {
+		t.Fatalf("同轮到达的未读事件不得被吞掉：%s", out)
+	}
+}
+
+func TestAcceptCommandRespectsCtxTimeoutUnderContendedLock(t *testing.T) {
+	e := newHookEnv(t)
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := board.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := b.Create(model.CreateInput{Title: "验收锁竞争", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.StartEntry(t1.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SubmitEntry(t1.ID, "", model.SubmitInput{Summary: "完成", Verification: "已查"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(e.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = st.WithLock(func(*store.Tx) error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+	released := false
+	unlock := func() {
+		if !released {
+			released = true
+			close(release)
+			<-done
+		}
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_ = Run(ctx, Input{
+		Provider:   ProviderCodex,
+		ConfigPath: e.cfgPath,
+		DataDir:    e.dataDir,
+		Stdin:      strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"lock-ac1","cwd":"` + e.personal + `","prompt":"通过：测锁超时"}`),
+	})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("锁竞争下应尊重 ctx 超时快速返回，实际耗时 %v", elapsed)
+	}
+	unlock()
+	if got, _, err := b.Get(t1.ID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("锁超时后任务应保持待验收：%v %v", got, err)
+	}
+}
+
+func TestAcceptCommandDirectoryIsolationAndAgyGuard(t *testing.T) {
+	e := newHookEnv(t)
+	subA := filepath.Join(e.personal, "sub-a")
+	subB := filepath.Join(e.personal, "sub-b")
+	proj := filepath.Join(e.personal, "proj")
+	projOther := filepath.Join(e.personal, "proj-other")
+	for _, d := range []string{subA, subB, proj, projOther} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := board.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkReview := func(title, dir string) string {
+		tk, err := b.Create(model.CreateInput{Title: title, ProjectDir: dir, Checklist: []string{"1", "2"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.StartEntry(tk.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.SubmitEntry(tk.ID, "", model.SubmitInput{Summary: "ok", Verification: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		return tk.ID
+	}
+
+	// 1. 父目录绝不自动归档子目录唯一待验收卡
+	childID := mkReview("子目录任务", subA)
+	file := filepath.Join(subA, "notes.md")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"file","cwd":"`+file+`","prompt":"通过："}`); out != "" {
+		t.Fatalf("cwd 是文件时不应触发口令或输出：%s", out)
+	}
+	outParent := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"dir1","cwd":"`+e.personal+`","prompt":"通过：继续"}`)
+	if !strings.Contains(outParent, "子目录存在待验收任务") || !strings.Contains(outParent, childID) {
+		t.Fatalf("父目录不应自动归档子目录卡，应列号提示：%s", outParent)
+	}
+	if got, _, err := b.Get(childID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("子目录任务 %s 必须保持待验收：%v %v", childID, got, err)
+	}
+
+	// 2. 兄弟前缀目录 proj vs proj-other 严格隔离
+	projOtherID := mkReview("兄弟前缀任务", projOther)
+	outPrefix := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"dir2","cwd":"`+proj+`","prompt":"通过：继续"}`)
+	if !strings.Contains(outPrefix, "没有「待验收」任务") {
+		t.Fatalf("兄弟前缀目录不应命中：%s", outPrefix)
+	}
+	if got, _, err := b.Get(projOtherID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("兄弟前缀目录任务不得被归档：%v %v", got, err)
+	}
+
+	// 3. Antigravity PreInvocation 即使带 prompt=通过： 也绝不触发归档
+	outAgy := e.run(ProviderAgy, EventPreInvocation, `{"conversationId":"agy1","workspacePaths":["`+subA+`"],"prompt":"通过："}`)
+	if strings.Contains(outAgy, "自动验收通过") {
+		t.Fatalf("Antigravity PreInvocation 不应触发口令验收：%s", outAgy)
+	}
+	if got, _, err := b.Get(childID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("Agy PreInvocation 后任务必须保持待验收：%v %v", got, err)
+	}
+
+	// 4. 跨区软链与禁区 cwd 携带「通过：」必须静默拒绝
+	denyLink := filepath.Join(e.denied, "link-to-sub")
+	if err := os.Symlink(subA, denyLink); err != nil {
+		t.Fatal(err)
+	}
+	if outDeny := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"dir3","cwd":"`+denyLink+`","prompt":"通过："}`); outDeny != "" {
+		t.Fatalf("禁区软链携带口令必须静默拒绝：%q", outDeny)
+	}
+	if got, _, err := b.Get(childID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("禁区软链不得归档任务：%v %v", got, err)
+	}
+
+	// 5. 父目录恰有 1 张精确匹配待验收卡时，直接归档该卡而不被子目录其他卡干扰
+	parentID := mkReview("父目录精确任务", e.personal)
+	outExact := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"dir4","cwd":"`+e.personal+`","prompt":"通过："}`)
+	if !strings.Contains(outExact, "已按用户口令自动验收通过并归档 "+parentID) {
+		t.Fatalf("精确匹配应优先归档父目录自身卡：%s", outExact)
+	}
+	if _, _, err := b.Get(parentID); err == nil {
+		t.Fatalf("%s 应已归档", parentID)
+	}
+	if got, _, err := b.Get(childID); err != nil || got.Status != model.StatusReview {
+		t.Fatalf("子目录卡 %s 不应受影响：%v %v", childID, got, err)
+	}
+
+	// 6. 子目录会话在无直接绑定卡时，可安全命中所属父项目的唯一待验收卡
+	parentID2 := mkReview("父项目待验收", e.personal)
+	outSub := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"dir5","cwd":"`+subB+`","prompt":"通过："}`)
+	if !strings.Contains(outSub, "已按用户口令自动验收通过并归档 "+parentID2) {
+		t.Fatalf("子目录会话应命中父项目唯一待验收卡：%s", outSub)
+	}
+	if _, _, err := b.Get(parentID2); err == nil {
+		t.Fatalf("%s 应已归档", parentID2)
+	}
+}
+
+func TestCorruptCursorPreservesUnreadEvents(t *testing.T) {
+	e := newHookEnv(t)
+	cursor := events.CursorFilePath(e.dataDir, ProviderCodex, "corrupt")
+	if err := events.WriteCursor(cursor, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cursor, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.appendEvent(events.Event{Type: events.TypeRejected, TaskID: "T-088", Title: "未读", Zone: "personal", ProjectDir: e.personal})
+	input := `{"hook_event_name":"UserPromptSubmit","session_id":"corrupt","cwd":"` + e.personal + `","prompt":"继续"}`
+	if out := e.run(ProviderCodex, "", input); out != "" {
+		t.Fatal("游标损坏时应静默", out)
+	}
+	if data, err := os.ReadFile(cursor); err != nil || string(data) != "bad" {
+		t.Fatalf("损坏的游标不能按首次接入处理：%q %v", data, err)
+	}
+	if err := events.WriteCursor(cursor, 0); err != nil {
+		t.Fatal(err)
+	}
+	if out := e.run(ProviderCodex, "", input); !strings.Contains(out, "T-088") {
+		t.Fatal("恢复游标后必须投递尚未消费的事件", out)
+	}
+}
+
+func TestPromptAcceptDoesNotOverwriteUnreadableCursor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 进程不受 chmod 0000 读权限限制")
+	}
+	e := newHookEnv(t)
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := board.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := b.Create(model.CreateInput{Title: "待验收卡", ProjectDir: e.personal, Checklist: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.StartEntry(t1.ID, "", board.ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SubmitEntry(t1.ID, "", model.SubmitInput{Summary: "ok", Verification: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	// 初始化会话游标，记录当前基线 seq
+	_ = e.run(ProviderCodex, "", `{"hook_event_name":"SessionStart","session_id":"perm1","cwd":"`+e.personal+`"}`)
+	cursorPath := events.CursorFilePath(e.dataDir, ProviderCodex, "perm1")
+	beforeSeq, err := events.ReadCursor(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 写入两条未读事件
+	log := events.OpenLog(e.dataDir)
+	if err := log.Append(e.now, events.TypeStarted, "T-080", "未读事件一", "personal", e.personal, "Codex", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Append(e.now, events.TypeRejected, "T-081", "未读事件二", "personal", e.personal, "Codex", "原因"); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟游标文件暂时不可读
+	if err := os.Chmod(cursorPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(cursorPath, 0o600)
+
+	// 触发口令验收产生新事件；因原游标不可读，绝不能覆写游标而吞掉 T-080/T-081
+	out := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"perm1","cwd":"`+e.personal+`","prompt":"通过："}`)
+	if !strings.Contains(out, "已按用户口令自动验收通过并归档 "+t1.ID) {
+		t.Fatalf("口令验收本身应成功：%s", out)
+	}
+	if err := os.Chmod(cursorPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seq, err := events.ReadCursor(cursorPath)
+	if err != nil || seq != beforeSeq {
+		t.Fatalf("不可读游标不得被口令操作覆写：seq=%d before=%d err=%v", seq, beforeSeq, err)
+	}
+	// 权限恢复后下一轮必须仍能收到 seq=1..2 的未读事件
+	outRecover := e.run(ProviderCodex, "", `{"hook_event_name":"UserPromptSubmit","session_id":"perm1","cwd":"`+e.personal+`","prompt":"继续"}`)
+	if !strings.Contains(outRecover, "T-080") || !strings.Contains(outRecover, "T-081") {
+		t.Fatalf("权限恢复后不得丢失未读事件：%s", outRecover)
+	}
+}

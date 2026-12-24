@@ -9,8 +9,11 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 # 纯 CLT 铁律：任何 SwiftUI View 都不允许用 @State / @Observable（本机无 Xcode，缺 SwiftUIMacros）。
-if grep -rnE '@State\b|@Observable\b' Sources --include='*.swift'; then
+if grep -rnE '@State|@Observable|@[[:alnum:]_]+\.(State|Observable)([^[:alnum:]_]|$)' Sources; then
   echo "[错误] 源码中出现被禁用的 @State 或 @Observable（本机 CLT 缺失 SwiftUIMacros）" >&2
+  exit 1
+elif [ "$?" -ne 1 ]; then
+  echo "[错误] 无法扫描 Swift 源码" >&2
   exit 1
 fi
 

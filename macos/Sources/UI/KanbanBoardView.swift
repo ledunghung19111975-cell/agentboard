@@ -192,7 +192,7 @@ struct KanbanToolbarLeftView: View {
 struct KanbanToolbarSearchView: View {
     @ObservedObject var filterState: KanbanFilterState
     @FocusState private var searchFocused: Bool
-    @StateObject private var hover = HoverModel()
+    @SwiftUI.StateObject private var hover = HoverModel()
 
     var body: some View {
         HStack(spacing: 6) {
@@ -257,7 +257,7 @@ struct KanbanToolbarRightView: View {
     @ObservedObject var loginItem: LoginItemManager
     var onNewTask: () -> Void
     var onCopyMCPConfig: () -> Void
-    @StateObject private var moreHover = HoverModel()
+    @SwiftUI.StateObject private var moreHover = HoverModel()
 
     var body: some View {
         HStack(spacing: 6) {
@@ -856,7 +856,7 @@ private struct KanbanCardView: View {
     let onMain: () -> Void
     /// 右键菜单动作：选中该卡并展开 Inspector，由 TaskDetailView 消费展开对应内联表单。
     let onFormAction: (DetailActionDraft.ActiveForm) -> Void
-    @StateObject private var hover = HoverModel()
+    @SwiftUI.StateObject private var hover = HoverModel()
 
     private var isActiveStatus: Bool {
         task.status == BoardStatus.todo || task.status == BoardStatus.doing || task.status == BoardStatus.review

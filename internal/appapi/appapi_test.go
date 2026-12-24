@@ -475,3 +475,40 @@ func TestEditOp(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchAcceptProtocol(t *testing.T) {
+	e := setup(t)
+	var items []map[string]string
+	for _, title := range []string{"方案", "实现"} {
+		var task TaskJSON
+		e.ok("create", map[string]any{"title": title, "project_dir": e.personal, "zone": "personal",
+			"checklist": []string{"甲", "乙"}}, &task)
+		e.ok("start", map[string]any{"id": task.ID, "expected_sha256": task.SHA256}, &task)
+		e.ok("submit", map[string]any{"id": task.ID, "expected_sha256": task.SHA256,
+			"summary": "完成", "verification": "已验证"}, &task)
+		items = append(items, map[string]string{"id": task.ID, "expected_sha256": task.SHA256})
+	}
+	const op = "batch_accept"
+	e.fail(op, nil, "INVALID_ARGUMENT")
+	e.fail(op, map[string]any{"items": make([]map[string]string, 51)}, "INVALID_ARGUMENT")
+	e.fail(op, map[string]any{"items": items, "extra": true}, model.CodeInvalidArgument)
+	p := map[string]any{"items": items}
+	items[1]["extra"] = "无效"
+	e.fail(op, p, model.CodeInvalidArgument)
+	delete(items[1], "extra")
+	sha := items[1]["expected_sha256"]
+	delete(items[1], "expected_sha256")
+	e.fail(op, p, model.CodeMissingField)
+	items[1]["expected_sha256"] = "stale"
+	e.fail(op, p, model.CodeStaleSHA256)
+	items[1]["expected_sha256"] = sha
+	var data struct {
+		IDs   []string `json:"accepted_ids"`
+		Count int      `json:"count"`
+	}
+	e.ok(op, p, &data)
+	if data.Count != 2 || strings.Join(data.IDs, ",") != "T-001,T-002" {
+		t.Fatal(data)
+	}
+	e.fail(op, p, model.CodeTaskNotFound)
+}

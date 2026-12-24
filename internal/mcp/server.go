@@ -34,7 +34,7 @@ func (s *server) instructionsFor() string {
 	return "AgentBoard 是人工验收闸门：Agent 只能上报进度和提交待验收，不能结项。\n" +
 		"流程：task_list 确认 task_id → task_upsert 登记开工并回写进度 → 完成后 task_submit_review " +
 		"提交 summary、artifacts、verification → 等待人工验收，被打回就按打回原因继续。\n" +
-		cwd +
+		cwd + deliverableRule + forceNewRule + "\n" +
 		"不得用 task_upsert 把「待验收」任务改回进行中。严禁为原任务的返工、修正或回退另建新卡（如「T-xxx 返工」）。" +
 		"用户在对话中要求修改时，改完直接对原 task_id 调用 task_submit_review 补交最新摘要、产物与验证，或请用户先打回原卡。" +
 		"补交保持待验收状态，刷新摘要，幂等合并产物，并追加验证记录。"

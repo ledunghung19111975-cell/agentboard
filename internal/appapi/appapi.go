@@ -140,6 +140,8 @@ func (s *Server) dispatch(op string, params json.RawMessage) (any, error) {
 		return s.opSubmit(params)
 	case "accept":
 		return s.opAccept(params)
+	case "batch_accept":
+		return s.opBatchAccept(params)
 	case "reject":
 		return s.opReject(params)
 	case "pause":
@@ -429,6 +431,16 @@ func (s *Server) opSubmit(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return toTaskJSON(e), nil
+}
+
+func (s *Server) opBatchAccept(raw json.RawMessage) (any, error) {
+	var p struct {
+		Items []board.BatchAcceptItem `json:"items"`
+	}
+	if err := decodeParams(raw, &p); err != nil {
+		return nil, err
+	}
+	return s.b.BatchAccept(p.Items)
 }
 
 type acceptParams struct {

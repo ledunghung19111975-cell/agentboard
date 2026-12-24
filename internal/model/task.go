@@ -96,6 +96,22 @@ func (t *Task) touch(now time.Time) {
 	t.Updated = now.Format(dateLayout)
 }
 
+// NormalizeForceNewReason 仅供有同目录候选的独立建卡使用。理由不足时由调用方返回候选。
+func NormalizeForceNewReason(raw string) (string, error) {
+	reason := oneLine(raw)
+	switch n := utf8.RuneCountInString(reason); {
+	case n < 4:
+		return "", nil
+	case n > MaxNoteRunes:
+		return "", E(CodeInvalidField, "force_new_reason 超过 %d 字", MaxNoteRunes)
+	}
+	return reason, nil
+}
+
+func (t *Task) LogIndependentCreation(reason string, now time.Time) {
+	t.addLog(now, "[%s 独立建卡理由] %s", t.Platform, oneLine(reason))
+}
+
 // CreateInput 是新建任务的入参。ProjectDir 须先经 ResolvePath 规范化。
 type CreateInput struct {
 	MainID     string

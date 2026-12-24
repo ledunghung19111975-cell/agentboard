@@ -180,11 +180,13 @@ func TestCursorRoundTrip(t *testing.T) {
 	if got, _ := ReadCursor(path); got != 50 {
 		t.Fatalf("覆盖写后应读到 50，得到 %d", got)
 	}
-	if err := os.WriteFile(path, []byte("不是数字"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadCursor(path); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("损坏游标应按不存在处理：%v", err)
+	for _, raw := range []string{"不是数字", "-1", ""} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadCursor(path); err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("损坏游标 %q 应与文件缺失区分：%v", raw, err)
+		}
 	}
 	// 游标目录与文件权限收紧到 0600/0700。
 	info, err := os.Stat(path)

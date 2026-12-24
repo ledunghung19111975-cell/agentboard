@@ -57,7 +57,7 @@ func Open(cfg *config.Config) (*Board, error) {
 // SetOnMutate 注入写盘后的回调；测试用它换计数桩，调用方也可覆盖默认的 SwiftBar 刷新。
 func (b *Board) SetOnMutate(fn func()) { b.onMutate = fn }
 
-// notifyMutated 在写操作整体成功之后调用；任何失败路径都不调。
+// notifyMutated 在释放目录锁后调用；批量操作若已归档部分任务也要刷新。
 func (b *Board) notifyMutated() {
 	if b.onMutate != nil {
 		b.onMutate()
@@ -487,6 +487,15 @@ type HookRejectOutcome struct {
 	Rejected bool
 }
 
+// 任务建好后分区规则或目录指向可能改变，不能只信任务文件里的旧分区名。
+func (b *Board) hookTaskInZone(t *model.Task, zoneName string) bool {
+	if t.Zone != zoneName {
+		return false
+	}
+	_, dir, err := b.resolveDirForZone(t.ProjectDir, zoneName)
+	return err == nil && dir == t.ProjectDir
+}
+
 // RejectForHook 在单次带 ctx 截止时间的目录锁事务内完成「定位待验收卡 → 分区校验 → ApplyReject → Save → 写事件」，
 // 避免双次加锁 TOCTOU 与 5s 默认锁超时击穿 Hook 的 500ms 硬预算。
 func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explicitID, reason string) HookRejectOutcome {
@@ -501,7 +510,7 @@ func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explic
 				return nil
 			}
 			got, gsha, err := tx.Get(id)
-			if err != nil || got.Zone != zoneName {
+			if err != nil || !b.hookTaskInZone(got, zoneName) {
 				out.Message = "[AgentBoard] 未在当前分区找到可打回的任务 " + id + "（仅支持打回当前分区的「待验收」任务）。"
 				return nil
 			}
@@ -511,13 +520,17 @@ func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explic
 			}
 			t, sha = got, gsha
 		} else {
-			entries, _, err := tx.List()
+			entries, warnings, err := tx.List()
 			if err != nil {
 				return err
 			}
+			if len(warnings) > 0 {
+				out.Message = "[AgentBoard] 无法确认待验收任务是否唯一，未执行打回。请核对后指定任务编号。"
+				return nil
+			}
 			var related []store.Entry
 			for _, e := range entries {
-				if e.Task.Zone == zoneName && e.Task.Status == model.StatusReview && events.Related(e.Task.ProjectDir, resolvedDir) {
+				if e.Task.Status == model.StatusReview && events.Related(e.Task.ProjectDir, resolvedDir) && b.hookTaskInZone(&e.Task, zoneName) {
 					related = append(related, e)
 				}
 			}
@@ -552,6 +565,132 @@ func (b *Board) RejectForHook(ctx context.Context, zoneName, resolvedDir, explic
 	})
 	if err != nil {
 		return HookRejectOutcome{}
+	}
+	return out
+}
+
+// HookAcceptOutcome 描述单次持锁内完成聊天口令验收归档的结果。
+type HookAcceptOutcome struct {
+	Entry    Entry
+	SelfSeq  int64
+	Message  string // 给模型的回复文案（含成功确认、未命中、多卡歧义、冲突拦截等）
+	Accepted bool
+}
+
+// AcceptForHook 在单次带 ctx 截止时间的目录锁事务内完成「定位待验收卡 → 分区校验 → 同号暂停冲突校验 → ApplyAcceptWithNote → Move → 写事件」，
+// 避免双次加锁 TOCTOU 与 5s 默认锁超时击穿 Hook 的 500ms 硬预算。
+// 无编号匹配采用分层安全策略：优先当前目录精确匹配，其次祖先项目目录匹配；绝不从父目录自动归档严格子目录的任务。
+func (b *Board) AcceptForHook(ctx context.Context, zoneName, resolvedDir, explicitID string, hasFollowUp bool) HookAcceptOutcome {
+	var out HookAcceptOutcome
+	err := b.st.WithLockContext(ctx, func(tx *store.Tx) error {
+		var t *model.Task
+		var sha string
+		if explicitID != "" {
+			id, err := store.CanonicalID(explicitID)
+			if err != nil {
+				out.Message = "[AgentBoard] 未在当前分区找到可验收的任务 " + explicitID + "（仅支持验收当前分区的「待验收」任务），未执行归档，请告知用户。"
+				return nil
+			}
+			got, gsha, err := tx.Get(id)
+			if err != nil || !b.hookTaskInZone(got, zoneName) {
+				out.Message = "[AgentBoard] 未在当前分区找到可验收的任务 " + id + "（仅支持验收当前分区的「待验收」任务），未执行归档，请告知用户。"
+				return nil
+			}
+			if got.Status != model.StatusReview {
+				out.Message = "[AgentBoard] 任务 " + got.ID + " 当前状态为「" + string(got.Status) + "」，不是「待验收」，未执行归档，请告知用户。"
+				return nil
+			}
+			t, sha = got, gsha
+		} else {
+			entries, warnings, err := tx.List()
+			if err != nil {
+				return err
+			}
+			// 不完整的列表不能证明只有一张待验收卡。警告可能包含其他分区的信息。
+			if len(warnings) > 0 {
+				out.Message = "[AgentBoard] 无法确认待验收任务是否唯一，未执行归档。请核对后用「通过 T-xxx」指定编号。"
+				return nil
+			}
+			var exact, ancestors, children []store.Entry
+			for _, e := range entries {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if e.Task.Status != model.StatusReview || !events.Related(e.Task.ProjectDir, resolvedDir) || !b.hookTaskInZone(&e.Task, zoneName) {
+					continue
+				}
+				switch {
+				case e.Task.ProjectDir == resolvedDir:
+					exact = append(exact, e)
+				case model.Within(e.Task.ProjectDir, resolvedDir):
+					ancestors = append(ancestors, e)
+				default:
+					children = append(children, e)
+				}
+			}
+			candidates := exact
+			if len(candidates) == 0 {
+				candidates = ancestors
+			}
+			switch len(candidates) {
+			case 0:
+				if len(children) > 0 {
+					ids := make([]string, 0, len(children))
+					for _, e := range children {
+						ids = append(ids, e.Task.ID)
+					}
+					out.Message = "[AgentBoard] 当前目录没有直接绑定的「待验收」任务；子目录存在待验收任务（" + strings.Join(ids, "、") + "），请先告知用户未执行归档，并请用户用「通过 T-xxx」显式确认。"
+					return nil
+				}
+				out.Message = "[AgentBoard] 当前目录没有「待验收」任务，未执行归档，请告知用户。"
+				return nil
+			case 1:
+				cp := candidates[0].Task
+				t, sha = &cp, candidates[0].SHA256
+			default:
+				ids := make([]string, 0, len(candidates))
+				for _, e := range candidates {
+					ids = append(ids, e.Task.ID)
+				}
+				out.Message = "[AgentBoard] 当前目录有多个「待验收」任务（" + strings.Join(ids, "、") + "），请先告知用户未执行归档，并请用户用「通过 T-xxx」或「通过 T-xxx：下一步内容」指定编号。"
+				return nil
+			}
+		}
+		if err := checkPausedDuplicate(tx, t.ID); err != nil {
+			if isCode(err, model.CodeArchiveConflict) {
+				out.Message = "[AgentBoard] 任务 " + t.ID + " 同时存在活跃和暂停副本，请先告知用户未执行归档并在看板核对。"
+				return nil
+			}
+			return err
+		}
+		if err := model.ApplyAcceptWithNote(t, "用户在对话中通过口令验收", b.now(), model.ActorHuman); err != nil {
+			return err
+		}
+		data, err := model.MarshalTask(t)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := tx.Move(t.ID, sha, store.DirTasks, store.DirArchiveDone, data); err != nil {
+			return err
+		}
+		out.SelfSeq = b.emitEvent(&eventSpec{typ: events.TypeAccepted, reason: "对话口令验收"}, t)
+		out.Entry = taskEntry(tx, t, store.SHA256Hex(data))
+		out.Accepted = true
+		if hasFollowUp {
+			out.Message = "[AgentBoard] 已按用户口令自动验收通过并归档 " + t.ID + "「" + t.Title + "」。请继续处理用户随后的新请求（若涉及新交付物，请先调 task_list / task_upsert 建新卡，勿再修改已归档的 " + t.ID + "）。"
+		} else {
+			out.Message = "[AgentBoard] 已按用户口令自动验收通过并归档 " + t.ID + "「" + t.Title + "」。"
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			return HookAcceptOutcome{Message: "[AgentBoard] 自动归档遇到异常，未确认归档完成，请告知用户在看板核对。"}
+		}
+		return HookAcceptOutcome{}
 	}
 	return out
 }
@@ -736,6 +875,18 @@ func (b *Board) EditEntry(id, expectedSHA string, in model.EditInput) (Entry, er
 	return out, nil
 }
 
+// 同号暂停副本可能包含尚未核对的内容，写入完成归档前一律保留两份源文件。
+func checkPausedDuplicate(tx *store.Tx, id string) error {
+	paused, err := tx.OccupiedIDs(store.DirArchivePaused)
+	if err != nil {
+		return err
+	}
+	if paused[id] {
+		return model.E(model.CodeArchiveConflict, "任务 %s 同时存在活跃和暂停副本，请先核对，未执行归档", id)
+	}
+	return nil
+}
+
 // archiveEntry 在锁内校验指纹、应用规则，再把更新后的任务移入 toDir，并返回落盘后的任务与归档指纹。
 // ev 非空时在移动成功后于锁内追加事件。
 func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Task) error, ev *eventSpec) (Entry, error) {
@@ -754,6 +905,11 @@ func (b *Board) archiveEntry(id, expectedSHA, toDir string, apply func(*model.Ta
 		}
 		if err := apply(t); err != nil {
 			return err
+		}
+		if toDir == store.DirArchiveDone {
+			if err := checkPausedDuplicate(tx, id); err != nil {
+				return err
+			}
 		}
 		data, err := model.MarshalTask(t)
 		if err != nil {
@@ -1049,19 +1205,20 @@ func (s *Scope) Get(taskID string) (TaskDetailView, error) {
 
 // UpsertInput 是 MCP task_upsert 的入参。
 type UpsertInput struct {
-	MainID       string
-	TaskID       string
-	ExpectedSHA  string
-	Platform     string
-	Title        string
-	NextStep     string
-	CheckItems   []string
-	AddArtifacts []string
-	Checklist    []string
-	CrossSession bool
-	NeedsReview  bool
-	ForceNew     bool
-	Note         string
+	MainID         string
+	TaskID         string
+	ExpectedSHA    string
+	Platform       string
+	Title          string
+	NextStep       string
+	CheckItems     []string
+	AddArtifacts   []string
+	Checklist      []string
+	CrossSession   bool
+	NeedsReview    bool
+	ForceNew       bool
+	ForceNewReason string
+	Note           string
 }
 
 // Upsert 更新已有任务（登记开工或上报进度），TaskID 为空时新建。
@@ -1193,10 +1350,26 @@ func (s *Scope) create(in UpsertInput) (Result, error) {
 			res = Result{
 				Action:     ActionSkipped,
 				Reason:     "该项目目录已有活跃任务，未建重复卡",
-				Hint:       "待开始或进行中的任务请带原 task_id 调用 task_upsert。待验收任务返工后直接对原 task_id 调用 task_submit_review。仅完全独立的并行新任务可用 force_new=true。",
+				Hint:       "待开始或进行中的任务请带原 task_id 调用 task_upsert。待验收任务返工后直接对原 task_id 调用 task_submit_review。仅独立并行的新交付物可传 force_new=true 和 force_new_reason。",
 				Candidates: cands,
 			}
 			return nil
+		}
+		var reason string
+		if len(cands) > 0 && in.ForceNew {
+			reason, err = model.NormalizeForceNewReason(in.ForceNewReason)
+			if err != nil {
+				return err
+			}
+			if reason == "" {
+				res = Result{
+					Action:     ActionSkipped,
+					Reason:     "同目录已有活跃任务，force_new=true 必须提供至少 4 字的 force_new_reason 说明为何不能复用原卡",
+					Hint:       "同一交付物、同一张图或同一功能的续改请复用原卡。进行中用 task_upsert，待验收直接对原 task_id 调用 task_submit_review 补交。确属独立并行新交付物再补传 force_new_reason。",
+					Candidates: cands,
+				}
+				return nil
+			}
 		}
 		// 先校验再占编号：校验失败不消耗编号。
 		if _, err := model.NewTask("T-000", newInput); err != nil {
@@ -1209,6 +1382,9 @@ func (s *Scope) create(in UpsertInput) (Result, error) {
 		t, err := model.NewTask(id, newInput)
 		if err != nil {
 			return err
+		}
+		if reason != "" {
+			t.LogIndependentCreation(reason, newInput.Now)
 		}
 		sha, err := tx.Save(t, "")
 		if err != nil {

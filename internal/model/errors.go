@@ -28,6 +28,8 @@ const (
 	CodeLockFailed           = "LOCK_FAILED"
 	CodeArchiveConflict      = "ARCHIVE_CONFLICT"
 	CodeInvalidArgument      = "INVALID_ARGUMENTS"
+	// 批量验收的条数边界按 v1.5 协议返回单数，不改变已有入参错误码。
+	CodeInvalidBatchSize = "INVALID_ARGUMENT"
 )
 
 // Error 是带稳定错误码的业务错误。

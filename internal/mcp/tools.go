@@ -55,7 +55,8 @@ func schema(required []string, props map[string]any) map[string]any {
 	return map[string]any{"type": "object", "properties": props, "required": required}
 }
 
-const forceNewRule = "force_new=true 仅用于核对候选后确认完全独立的并行新任务，严禁用于已有待验收或进行中任务的返工或补充。"
+const deliverableRule = "按交付物建卡，不按对话轮次建卡。同一文档、流程图或功能的多轮补齐、微调均复用原卡，进行中用 task_upsert，待验收直接用原 task_id 调 task_submit_review 补交。线框、方案、实现、发布优先合并为一张卡的验收清单，或按主线阶段合并。"
+const forceNewRule = "同目录已有活跃卡时，核对候选后仅为独立并行的新交付物传 force_new=true 和 force_new_reason，严禁用于待验收或进行中任务的返工或补充。"
 
 // toolDefinitions 声明 MCP 工具。结项、打回、暂停与作废仅限人工操作。
 // autoZone 决定 task_list 的 cwd 是否必填：固定分区下可以省略，传了仍会校验。
@@ -84,22 +85,23 @@ func toolDefinitions(autoZone bool) []toolDef {
 			Description: "登记开工或上报进度，勾选清单、登记产物、写下一步。待开始或进行中任务请带原 task_id。" +
 				"待验收任务拒绝上报进度（ALREADY_PENDING_REVIEW），返工后请直接对原 task_id 调用 task_submit_review。" +
 				"task_id 留空表示新建，须传 cross_session=true 或 needs_review=true。cwd 优先传具体子项目目录，同目录已有活跃任务时默认返回候选。" +
-				forceNewRule,
+				deliverableRule + forceNewRule,
 			InputSchema: schema([]string{"cwd"}, map[string]any{
-				"cwd":             strProp("项目目录的绝对路径（优先传具体子项目目录），每次调用必填"),
-				"task_id":         strProp("要更新的任务编号（如 T-003），先调用 task_list 确认；留空表示新建"),
-				"expected_sha256": strProp("task_list 返回的 sha256。勾选清单或修改字段时建议传入，任务已被改过则拒绝写入"),
-				"platform":        strProp("执行平台名，如 ZCode、Antigravity、Codex、OpenCode"),
-				"title":           strProp("任务标题，新建时必填；更新已有任务时不使用，标题不能经 MCP 修改"),
-				"next_step":       strProp("下一步要做什么"),
-				"check_items":     checkItemsProp("更新已有任务时要勾选的验收清单项：序号（task_list 返回的 checklist.n）或条款原文，任何一项匹配失败整体拒绝；新建时不能传"),
-				"add_artifacts":   strArrayProp("要登记的产物路径，相对项目目录或绝对路径；必须已存在且位于项目目录内"),
-				"checklist":       strArrayProp("新建时的验收清单，2~5 条条款"),
-				"cross_session":   boolProp("新建时：这项工作需要跨会话继续"),
-				"needs_review":    boolProp("新建时：这项工作完成后需要人工验收"),
-				"main_id":         strProp("task_list 返回的本区推进中主线编号。仅建卡或为尚未绑定的卡补充，空值保留原绑定，禁止改绑或解绑"),
-				"force_new":       boolProp("默认 false，先核对同目录 candidates。" + forceNewRule + "标题引用同目录待验收编号时仍会跳过建卡。"),
-				"note":            strProp("进度备注，不超过 200 字，写入验收与打回记录"),
+				"cwd":              strProp("项目目录的绝对路径（优先传具体子项目目录），每次调用必填"),
+				"task_id":          strProp("要更新的任务编号（如 T-003），先调用 task_list 确认；留空表示新建"),
+				"expected_sha256":  strProp("task_list 返回的 sha256。勾选清单或修改字段时建议传入，任务已被改过则拒绝写入"),
+				"platform":         strProp("执行平台名，如 ZCode、Antigravity、Codex、OpenCode"),
+				"title":            strProp("任务标题，新建时必填；更新已有任务时不使用，标题不能经 MCP 修改"),
+				"next_step":        strProp("下一步要做什么"),
+				"check_items":      checkItemsProp("更新已有任务时要勾选的验收清单项：序号（task_list 返回的 checklist.n）或条款原文，任何一项匹配失败整体拒绝；新建时不能传"),
+				"add_artifacts":    strArrayProp("要登记的产物路径，相对项目目录或绝对路径；必须已存在且位于项目目录内"),
+				"checklist":        strArrayProp("新建时的验收清单，2~5 条条款"),
+				"cross_session":    boolProp("新建时：这项工作需要跨会话继续"),
+				"needs_review":     boolProp("新建时：这项工作完成后需要人工验收"),
+				"main_id":          strProp("task_list 返回的本区推进中主线编号。仅建卡或为尚未绑定的卡补充，空值保留原绑定，禁止改绑或解绑"),
+				"force_new":        boolProp("默认 false，先核对同目录 candidates。" + forceNewRule + "标题引用同目录待验收编号时仍会跳过建卡。"),
+				"force_new_reason": strProp("仅同目录已有活跃卡且 force_new=true 时必填。用 4–200 字说明为何不能复用原卡，写入新卡验收记录。"),
+				"note":             strProp("进度备注，不超过 200 字，写入验收与打回记录"),
 			}),
 		},
 		{
@@ -137,20 +139,21 @@ type listArgs struct {
 }
 
 type upsertArgs struct {
-	MainID       string   `json:"main_id"`
-	CWD          string   `json:"cwd"`
-	TaskID       string   `json:"task_id"`
-	ExpectedSHA  string   `json:"expected_sha256"`
-	Platform     string   `json:"platform"`
-	Title        string   `json:"title"`
-	NextStep     string   `json:"next_step"`
-	CheckItems   []any    `json:"check_items"`
-	AddArtifacts []string `json:"add_artifacts"`
-	Checklist    []string `json:"checklist"`
-	CrossSession bool     `json:"cross_session"`
-	NeedsReview  bool     `json:"needs_review"`
-	ForceNew     bool     `json:"force_new"`
-	Note         string   `json:"note"`
+	MainID         string   `json:"main_id"`
+	CWD            string   `json:"cwd"`
+	TaskID         string   `json:"task_id"`
+	ExpectedSHA    string   `json:"expected_sha256"`
+	Platform       string   `json:"platform"`
+	Title          string   `json:"title"`
+	NextStep       string   `json:"next_step"`
+	CheckItems     []any    `json:"check_items"`
+	AddArtifacts   []string `json:"add_artifacts"`
+	Checklist      []string `json:"checklist"`
+	CrossSession   bool     `json:"cross_session"`
+	NeedsReview    bool     `json:"needs_review"`
+	ForceNew       bool     `json:"force_new"`
+	ForceNewReason string   `json:"force_new_reason"`
+	Note           string   `json:"note"`
 }
 
 type submitArgs struct {
@@ -271,17 +274,18 @@ func (s *server) toolUpsert(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	in := board.UpsertInput{MainID: a.MainID,
-		TaskID:       a.TaskID,
-		ExpectedSHA:  a.ExpectedSHA,
-		Platform:     a.Platform,
-		Title:        a.Title,
-		NextStep:     a.NextStep,
-		AddArtifacts: a.AddArtifacts,
-		Checklist:    a.Checklist,
-		CrossSession: a.CrossSession,
-		NeedsReview:  a.NeedsReview,
-		ForceNew:     a.ForceNew,
-		Note:         a.Note,
+		TaskID:         a.TaskID,
+		ExpectedSHA:    a.ExpectedSHA,
+		Platform:       a.Platform,
+		Title:          a.Title,
+		NextStep:       a.NextStep,
+		AddArtifacts:   a.AddArtifacts,
+		Checklist:      a.Checklist,
+		CrossSession:   a.CrossSession,
+		NeedsReview:    a.NeedsReview,
+		ForceNew:       a.ForceNew,
+		ForceNewReason: a.ForceNewReason,
+		Note:           a.Note,
 	}
 	for i, item := range a.CheckItems {
 		switch v := item.(type) {

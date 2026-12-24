@@ -308,6 +308,7 @@ func TestMCPProtocol(t *testing.T) {
 		t.Errorf("固定分区应给出本模式的调用指引：%q", instr)
 	}
 	if instr := init["instructions"].(string); !strings.Contains(instr, "原 task_id") ||
+		!strings.Contains(instr, "按交付物建卡") || !strings.Contains(instr, "force_new_reason") ||
 		!strings.Contains(instr, "返工") || strings.Contains(instr, "不要再修改它") {
 		t.Errorf("初始化应说明待验收返工走原卡：%q", instr)
 	}
@@ -332,6 +333,9 @@ func TestMCPProtocol(t *testing.T) {
 		desc := tool["description"].(string)
 		switch tool["name"] {
 		case "task_upsert":
+			if schema["properties"].(map[string]any)["force_new_reason"] == nil || !strings.Contains(desc, "不按对话轮次") {
+				t.Fatal("建卡协议缺少独立建卡理由或交付物指引")
+			}
 			force := schema["properties"].(map[string]any)["force_new"].(map[string]any)["description"].(string)
 			for _, text := range []string{desc, force} {
 				if !strings.Contains(text, "独立") || !strings.Contains(text, "返工") || !strings.Contains(text, "待验收") {
@@ -732,7 +736,7 @@ func TestMCPRejectsFileAsCWD(t *testing.T) {
 	}
 }
 
-// 同目录已有活跃任务时默认返回候选防重复；传 force_new=true 放行建新卡，且仍受 needs_review/cross_session 门禁约束。
+// 同目录新交付物须给出独立理由，且仍受 needs_review/cross_session 门禁约束。
 func TestMCPUpsertForceNew(t *testing.T) {
 	fx := newFixture(t)
 	h := start(t, fx, auto(), nil, false)
@@ -781,9 +785,17 @@ func TestMCPUpsertForceNew(t *testing.T) {
 		t.Fatalf("force_new 不得绕过待验收返工保护：%v", dup.data)
 	}
 
-	// force_new=true + needs_review=true 同目录独立任务正常建出 T-002
+	missing := h.call("task_upsert", map[string]any{
+		"cwd": fx.personal, "platform": "ZCode", "title": "任务二", "checklist": []string{"甲", "乙"}, "needs_review": true, "force_new": true,
+	})
+	wantOK(t, missing)
+	if missing.data["action"] != board.ActionSkipped || !strings.Contains(missing.data["reason"].(string), "force_new_reason") {
+		t.Fatalf("无理由应跳过：%v", missing.data)
+	}
+	// 确认独立交付物后建出 T-002。
 	r3 := h.call("task_upsert", map[string]any{
 		"cwd": fx.personal, "platform": "ZCode", "title": "任务二", "checklist": []string{"条款A", "条款B"}, "needs_review": true, "force_new": true,
+		"force_new_reason": "另一份独立报告",
 	})
 	wantOK(t, r3)
 	if r3.data["action"] != board.ActionCreated || r3.data["task_id"] != "T-002" {
@@ -793,5 +805,9 @@ func TestMCPUpsertForceNew(t *testing.T) {
 	tasks, _, err := h.board.List(board.Filter{})
 	if err != nil || len(tasks) != 2 {
 		t.Fatalf("期望 2 张活跃卡，实际 %d (err=%v)", len(tasks), err)
+	}
+	task, _, err := h.board.Get("T-002")
+	if err != nil || !strings.Contains(task.LatestReviewNote(), "[ZCode 独立建卡理由] 另一份独立报告") {
+		t.Fatalf("MCP 未透传理由：%+v %v", task, err)
 	}
 }

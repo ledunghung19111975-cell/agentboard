@@ -4,7 +4,7 @@ struct MainDetailView: View {
     @ObservedObject var store: BoardStore
     @ObservedObject var state: KanbanFilterState
     let onNew: (MainLineInfo) -> Void
-    @StateObject private var disclosure = StageDisclosure()
+    @SwiftUI.StateObject private var disclosure = StageDisclosure()
 
     @MainActor private final class StageDisclosure: ObservableObject {
         @Published var showVoided = false

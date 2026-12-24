@@ -1,7 +1,7 @@
 {
   "ok": true,
   "data": {
-    "version": "0.1.0",
+    "version": "1.6.0",
     "data_dir": "/opt/example/data",
     "config_path": "/opt/example/config.toml",
     "config_exists": true,

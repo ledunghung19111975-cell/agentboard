@@ -55,6 +55,9 @@ func (b *Board) AcceptWithFollowUp(id, expectedSHA string, follow *FollowUpInput
 		if _, err := model.Transition(src.Status, model.ActionAccept, model.ActorHuman); err != nil {
 			return err
 		}
+		if err := checkPausedDuplicate(tx, id); err != nil {
+			return err
+		}
 		// 先检查两个物理目录，不能因同号残留而跳过已存在的接力卡。
 		for _, list := range []func() ([]store.Entry, []string, error){tx.List, tx.ListPaused} {
 			tasks, w, err := list()
@@ -153,11 +156,8 @@ func persistRelay(tx relayFiles, src, next *model.Task) (string, error) {
 		}
 		return "", errors.Join(err, tx.RemoveFile(store.DirArchiveDone, src.ID))
 	}
-	// 曾中断恢复留下的暂停副本，也不能在移除活跃卡后重新出现。
-	for _, dir := range []string{store.DirArchivePaused, store.DirTasks} {
-		if err := tx.RemoveFile(dir, src.ID); err != nil {
-			return "", fmt.Errorf("已派生 %s，清理源卡 %s 失败：%w", next.ID, src.ID, err)
-		}
+	if err := tx.RemoveFile(store.DirTasks, src.ID); err != nil {
+		return "", fmt.Errorf("已派生 %s，清理源卡 %s 失败：%w", next.ID, src.ID, err)
 	}
 	return store.SHA256Hex(data), nil
 }

@@ -4,21 +4,61 @@ import AppKit
 // 内联验收 / 打回草稿：全部状态收在 ObservableObject，View 不持有任何宏展开的本地状态。
 @MainActor
 final class InlineActionDraft: ObservableObject {
+    @Published var layoutMode: PopoverLayoutMode = .auto
+    @Published var expandedClusterIDs: Set<String> = []
+    @Published private(set) var pendingBatch: ReviewCluster?
+    @Published var listHeight: CGFloat = 396
+    var batchAcceptingClusterID: String? { pendingBatch?.id }
     @Published var acceptingTaskID: String?
     @Published var rejectingTaskID: String?
     @Published var rejectReason: String = ""
     @Published var copyAfterReject: Bool = true
 
     @Published var followUp = FollowUpDraft()
-    var isEditing: Bool { acceptingTaskID != nil || rejectingTaskID != nil }
+    var isEditing: Bool { acceptingTaskID != nil || rejectingTaskID != nil || pendingBatch != nil }
+
+    func toggleLayout(grouped: Bool) {
+        cancel()
+        layoutMode = grouped ? .flat : .grouped
+    }
+
+    func toggleCluster(_ cluster: ReviewCluster) {
+        if expandedClusterIDs.remove(cluster.id) == nil {
+            expandedClusterIDs.insert(cluster.id)
+        } else if cluster.tasks.contains(where: { $0.id == acceptingTaskID || $0.id == rejectingTaskID }) {
+            cancel()
+        }
+    }
+
+    func beginBatchAccept(_ cluster: ReviewCluster) {
+        cancel()
+        guard cluster.tasks.count >= 2, cluster.batchUnavailableReason == nil else { return }
+        pendingBatch = cluster
+    }
+
+    func cancelBatchAccept() {
+        pendingBatch = nil
+    }
+
+    func validateBatch(_ tasks: [TaskItem]) {
+        guard let pendingBatch else { return }
+        let reviews = tasks.filter { $0.status == BoardStatus.review }
+        let clusters = BoardLogic.popoverReviewClusters(reviews)
+        if !BoardLogic.effectiveGrouped(mode: layoutMode, reviewTasks: reviews, clusters: clusters)
+            || !clusters.contains(where: pendingBatch.matches) {
+            cancelBatchAccept()
+        }
+    }
 
     func beginAccept(_ task: TaskItem) {
+        cancelBatchAccept()
         followUp = FollowUpDraft(owner: task.owner.isEmpty ? "用户" : task.owner)
         rejectingTaskID = nil
         acceptingTaskID = task.id
     }
 
     func beginReject(_ id: String) {
+        cancelBatchAccept()
         acceptingTaskID = nil
         rejectingTaskID = id
         rejectReason = ""
@@ -26,6 +66,7 @@ final class InlineActionDraft: ObservableObject {
     }
 
     func cancel() {
+        cancelBatchAccept()
         followUp = FollowUpDraft()
         acceptingTaskID = nil
         rejectingTaskID = nil
@@ -58,8 +99,11 @@ struct PopoverView: View {
     }
 
     var body: some View {
+        let reviews = activeTasks.filter { $0.status == BoardStatus.review }
+        let clusters = BoardLogic.popoverReviewClusters(reviews)
+        let grouped = BoardLogic.effectiveGrouped(mode: draft.layoutMode, reviewTasks: reviews, clusters: clusters)
         VStack(spacing: 0) {
-            header
+            header(grouped: grouped)
                 .frame(height: 40)
             Divider().overlay(Theme.hairline)
             if let err = store.loadError {
@@ -74,7 +118,7 @@ struct PopoverView: View {
             if store.snapshot == nil && store.loadError == nil {
                 loadingState
             } else if hasTasks {
-                taskList
+                taskList(grouped: grouped, clusters: clusters)
             } else {
                 emptyState
             }
@@ -86,19 +130,31 @@ struct PopoverView: View {
         .frame(maxHeight: 520)
         .background(.ultraThinMaterial)
         .onChange(of: activeTasks) { previous, current in
+            draft.validateBatch(current)
+            draft.expandedClusterIDs.formIntersection(clusters.map(\.id))
             guard let id = draft.acceptingTaskID ?? draft.rejectingTaskID else { return }
             let before = previous.first { $0.id == id }
             let after = current.first { $0.id == id }
-            if after?.status != BoardStatus.review || before?.sha256 != after?.sha256 { draft.cancel() }
+            if after?.status != BoardStatus.review || before?.sha256 != after?.sha256 {
+                draft.cancel()
+            } else if grouped, let group = clusters.first(where: { $0.tasks.contains { $0.id == id } }) {
+                draft.expandedClusterIDs.insert(group.id)
+            }
         }
     }
 
     // MARK: - 顶部 40pt 轻标题栏
 
-    private var header: some View {
+    private func header(grouped: Bool) -> some View {
         HStack(spacing: 8) {
             headerStatus
             Spacer()
+            if reviewCount > 1 {
+                iconButton(grouped ? "list.bullet" : "rectangle.3.group",
+                           help: grouped ? "切换平铺视图" : "按项目分组折叠", disabled: store.isBusy) {
+                    draft.toggleLayout(grouped: grouped)
+                }
+            }
             iconButton("arrow.clockwise", help: "刷新", disabled: store.isBusy) {
                 store.refresh(source: "popover-button")
             }
@@ -153,6 +209,7 @@ struct PopoverView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
+        .accessibilityLabel(help)
     }
 
     // MARK: - 顶部固定反馈区（不放进滚动区）
@@ -162,6 +219,7 @@ struct PopoverView: View {
             Image(systemName: icon).font(.caption).foregroundColor(tint)
             Text(text).font(.caption).foregroundColor(tint).textSelection(.enabled)
                 .lineLimit(2)
+                .help(text)
             Spacer(minLength: 4)
             Button {
                 store.clearFeedback()
@@ -218,25 +276,164 @@ struct PopoverView: View {
 
     // MARK: - 正文区
 
-    private var taskList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if let snap = store.snapshot {
-                    let groups = BoardLogic.popoverGroups(snap.tasks)
+    private func taskList(grouped: Bool, clusters: [ReviewCluster]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    let groups = BoardLogic.popoverGroups(activeTasks)
                     ForEach(groups, id: \.title) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             groupHeader(title: group.title, count: group.tasks.count)
-                            ForEach(group.tasks) { task in
-                                taskCard(task)
+                            if grouped && group.tasks.first?.status == BoardStatus.review {
+                                ForEach(clusters) { cluster in
+                                    if cluster.tasks.count == 1 {
+                                        compactRow(cluster.latestTask)
+                                            .background(Theme.cardBg, in: RoundedRectangle(cornerRadius: 8))
+                                    } else {
+                                        clusterCard(cluster)
+                                    }
+                                }
+                            } else {
+                                ForEach(group.tasks) { task in taskCard(task) }
                             }
                         }
                     }
                 }
+                .padding(12)
+                .onGeometryChange(for: CGFloat.self) { min(396, ceil($0.size.height)) } action: { height in
+                    if height > 0 { draft.listHeight = height }
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
+            .frame(idealHeight: draft.listHeight, maxHeight: draft.listHeight)
+            .onChange(of: draft.batchAcceptingClusterID) { _, id in
+                if let id { proxy.scrollTo("confirm:\(id)", anchor: .center) }
+            }
         }
-        .frame(maxHeight: 396)
+    }
+
+    private func clusterCard(_ cluster: ReviewCluster) -> some View {
+        let expanded = draft.expandedClusterIDs.contains(cluster.id)
+        return VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Button { draft.toggleCluster(cluster) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                        Image(systemName: cluster.isMainLine ? "point.3.connected.trianglepath.dotted" : "folder")
+                            .foregroundStyle(Theme.textSecondary)
+                        Text(cluster.title).lineLimit(1).truncationMode(.middle)
+                        Text("\(cluster.tasks.count)").font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.accentReview).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Theme.accentReviewSoft, in: Capsule()).fixedSize()
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 40)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(cluster.isMainLine ? "\(cluster.latestTask.mainId) · \(cluster.title)" : cluster.latestTask.projectDir)
+                .accessibilityLabel("\(expanded ? "收起" : "展开")\(cluster.title)，\(cluster.tasks.count) 项")
+                if !cluster.latestTask.artifacts.isEmpty {
+                    iconButton("doc.text", help: "打开最新产物 · \(cluster.latestTask.id)", disabled: store.isBusy) {
+                        store.openArtifact(task: cluster.latestTask)
+                    }
+                }
+                Button {
+                    draft.beginBatchAccept(cluster)
+                } label: {
+                    Text("全过 (\(cluster.tasks.count))")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentSuccess)
+                        .padding(.horizontal, 8).frame(height: 24)
+                        .overlay(Capsule().strokeBorder(Theme.accentSuccess.opacity(0.6), lineWidth: 1))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain).fixedSize()
+                .disabled(store.isBusy || store.loadError != nil || cluster.batchUnavailableReason != nil ||
+                          draft.batchAcceptingClusterID == cluster.id)
+                .help(cluster.batchUnavailableReason ?? "核对本组编号后批量验收")
+            }
+            .padding(.horizontal, 9)
+            if let pending = draft.pendingBatch, pending.matches(cluster) {
+                batchConfirmation(pending)
+                    .padding(.horizontal, 8).padding(.bottom, 8)
+                    .id("confirm:\(cluster.id)")
+            }
+            if expanded {
+                ForEach(cluster.tasks) { task in
+                    Divider().padding(.horizontal, 8)
+                    compactRow(task)
+                }
+            }
+        }
+        .background(Theme.cardBg, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1).allowsHitTesting(false))
+    }
+
+    private func batchConfirmation(_ pending: ReviewCluster) -> some View {
+        let count = pending.tasks.count
+        return VStack(alignment: .leading, spacing: 6) {
+            Label("确认全部通过并归档 \(count) 项？", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentReview)
+            Text(pending.idPreview)
+                .font(.system(size: 11, design: .monospaced)).fixedSize(horizontal: false, vertical: true)
+                .help(pending.tasks.map(\.id).joined(separator: "、"))
+            HStack(spacing: 8) {
+                // 确认靠左，和组头右侧入口错开，滚动定位时连点原处也不会通过。
+                Button("确认全部通过 (\(count))") {
+                    // 点击时再次对照当前快照，只发送第一次点击时冻结的编号和指纹。
+                    draft.validateBatch(store.snapshot?.tasks ?? [])
+                    guard !store.isBusy, store.loadError == nil, draft.pendingBatch?.matches(pending) == true else { return }
+                    draft.cancelBatchAccept()
+                    store.batchAcceptTasks(pending.tasks)
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.accentSuccess)
+                Text("归档后不可撤销").font(.caption).foregroundStyle(Theme.textSecondary)
+                Spacer(minLength: 0)
+                Button("取消") { draft.cancelBatchAccept() }
+            }
+            .controlSize(.small)
+        }
+        .padding(9)
+        .background(Theme.accentReviewSoft, in: RoundedRectangle(cornerRadius: 6))
+        .disabled(store.isBusy)
+    }
+
+    private func compactRow(_ task: TaskItem) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 2) {
+                Button {
+                    guard draft.acceptingTaskID != task.id, draft.rejectingTaskID != task.id else { return }
+                    onSelectTask(task.id)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(task.id).font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Theme.textSecondary).fixedSize()
+                        Text(ownerLabel(task)).font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                            .background(Theme.subtleBg, in: Capsule()).frame(maxWidth: 56)
+                        Text(task.title).font(.system(size: 12, weight: .medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("\(task.progressDone)/\(task.progressTotal)")
+                            .font(.system(size: 10, design: .monospaced)).foregroundStyle(progressTint(task)).fixedSize()
+                    }
+                    .lineLimit(1).frame(height: 42).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("\(task.id) · \(ownerLabel(task)) · \(task.title)")
+                if !task.artifacts.isEmpty {
+                    iconButton("doc.text", help: "打开第一个产物", disabled: store.isBusy) { store.openArtifact(task: task) }
+                }
+                iconButton("checkmark", help: "验收通过并归档", disabled: store.isBusy) { draft.beginAccept(task) }
+                iconButton("arrow.uturn.backward", help: "填写原因打回重做", disabled: store.isBusy) { draft.beginReject(task.id) }
+                iconButton("doc.on.doc", help: "复制任务书", disabled: store.isBusy) { store.copyBrief(task) }
+            }
+            if draft.acceptingTaskID == task.id || draft.rejectingTaskID == task.id {
+                inlineForms(task, isReview: true).padding(.bottom, 8)
+            }
+        }
+        .padding(.horizontal, 8)
     }
 
     /// 分节标题：待验收组带 6pt 暖橙圆点 + 橙字，其余组保持次级灰。

@@ -156,7 +156,7 @@ struct TaskDetailView: View {
     var onCloseInspector: () -> Void = {}
     var onTaskArchived: () -> Void = {}
     var onInlineFormActiveChange: ((Bool) -> Void) = { _ in }
-    @StateObject private var draft = DetailActionDraft()
+    @SwiftUI.StateObject private var draft = DetailActionDraft()
 
     /// 活跃态（待开始/进行中/待验收）且非只读归档时才允许人工编辑。
     private var isEditableTask: Bool {

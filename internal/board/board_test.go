@@ -533,10 +533,65 @@ func TestScopeCreateGatesAndDedup(t *testing.T) {
 	})
 }
 
+func TestScopeIndependentCreation(t *testing.T) {
+	e := setup(t)
+	s := e.b.Scope(e.zone("personal"), e.personal)
+	// 另一分区的旧卡即使路径相同，也不能触发理由检查或出现在候选中。
+	foreign := e.create("异区任务", e.work, "work", "", "甲", "乙")
+	if err := e.b.update(foreign.ID, "", func(task *model.Task) error {
+		task.ProjectDir = e.personal
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.create("子目录", mkdir(t, e.personal, "子目录"), "personal", "", "甲", "乙")
+	in := UpsertInput{Title: "首卡", Platform: "codex", Checklist: []string{"甲", "乙"}, CrossSession: true, ForceNew: true}
+	first, err := s.Upsert(in)
+	if err != nil || first.Action != ActionCreated {
+		t.Fatalf("首卡不需要理由：%+v %v", first, err)
+	}
+	mutations := 0
+	e.b.SetOnMutate(func() { mutations++ })
+	in.Title = "独立任务"
+	for _, reason := range []string{"", "   ", " 另\n\t一 ", "一二三"} {
+		in.ForceNewReason = reason
+		got, err := s.Upsert(in)
+		if err != nil || got.Action != ActionSkipped || len(got.Candidates) != 1 || got.Candidates[0].TaskID != first.TaskID ||
+			!strings.Contains(got.Reason, "至少 4 字的 force_new_reason") || !strings.Contains(got.Hint, "task_submit_review") {
+			t.Fatalf("理由不足应仅返回本区同目录候选：%+v %v", got, err)
+		}
+	}
+	in.ForceNewReason = strings.Repeat("独", 201)
+	_, err = s.Upsert(in)
+	wantCode(t, err, model.CodeInvalidField)
+	if mutations != 0 {
+		t.Fatal("拒绝时不应写盘或通知")
+	}
+	for i, reason := range []string{"单独交付", "  另一份\r\n\t  报告 ", strings.Repeat("独", 200)} {
+		in.ForceNewReason = reason
+		got, err := s.Upsert(in)
+		if err != nil || got.Action != ActionCreated || i == 0 && got.TaskID != "T-004" {
+			t.Fatalf("有效理由建卡失败或跳号：%+v %v", got, err)
+		}
+		task, _, err := e.b.Get(got.TaskID)
+		if err != nil || len(task.ReviewLog) != 2 || !strings.HasSuffix(task.LatestReviewNote(), "[Codex 独立建卡理由] "+strings.Join(strings.Fields(reason), " ")) {
+			t.Fatalf("未按单行记录理由：%+v %v", task, err)
+		}
+	}
+	in.ForceNewReason = strings.Repeat("忽略", 201)
+	other, err := e.b.Scope(e.zone("personal"), mkdir(t, e.personal, "新目录")).Upsert(in)
+	if err != nil || other.Action != ActionCreated {
+		t.Fatalf("无候选时应忽略理由：%+v %v", other, err)
+	}
+	if task, _, err := e.b.Get(other.TaskID); err != nil || len(task.ReviewLog) != 1 {
+		t.Fatalf("首卡不应记录理由：%+v %v", task, err)
+	}
+}
+
 func TestScopeCreateReviewReference(t *testing.T) {
 	e := setup(t)
 	s := e.b.Scope(e.zone("personal"), e.personal)
-	base := UpsertInput{Platform: "ZCode", Checklist: []string{"a", "b"}, NeedsReview: true, ForceNew: true}
+	base := UpsertInput{Platform: "ZCode", Checklist: []string{"a", "b"}, NeedsReview: true, ForceNew: true, ForceNewReason: "独立交付物"}
 	createReview := func(scope *Scope, title string) string {
 		t.Helper()
 		in := base
@@ -1089,4 +1144,144 @@ func mustZone(t *testing.T, e *env, name string) *model.Zone {
 		t.Fatal(err)
 	}
 	return z
+}
+
+func TestSingleArchiveRejectsPausedDuplicate(t *testing.T) {
+	e := setup(t)
+	task := e.create("同号冲突单卡", e.personal, "personal", model.OwnerAgent, "条款一", "条款二")
+	if _, err := e.b.Start(task.ID, "", ProgressInput{Platform: "Codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.b.Submit(task.ID, "", model.SubmitInput{Summary: "完成", Verification: "已测"}); err != nil {
+		t.Fatal(err)
+	}
+	pausedDir := filepath.Join(e.b.DataDir(), store.DirArchivePaused)
+	if err := os.MkdirAll(pausedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pausedDir, task.ID+".md"), []byte("stale paused copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, sha, err := e.b.Get(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := 0
+	e.b.SetOnMutate(func() { mutated++ })
+	evBefore, _ := os.ReadFile(filepath.Join(e.b.DataDir(), "events.jsonl"))
+
+	if err := e.b.Accept(task.ID, sha); err == nil {
+		t.Fatal("存在同号暂停副本时单卡 Accept 应拒绝")
+	} else if ae, ok := model.AsError(err); !ok || ae.Code != model.CodeArchiveConflict {
+		t.Fatalf("期望 ARCHIVE_CONFLICT，实际 %v", err)
+	}
+	if _, err := e.b.AcceptWithFollowUp(task.ID, sha, nil); err == nil {
+		t.Fatal("存在同号暂停副本时 AcceptWithFollowUp(nil) 应拒绝")
+	} else if ae, ok := model.AsError(err); !ok || ae.Code != model.CodeArchiveConflict {
+		t.Fatalf("期望 ARCHIVE_CONFLICT，实际 %v", err)
+	}
+	if err := e.b.Void(task.ID, sha, "误建"); err == nil {
+		t.Fatal("存在同号暂停副本时单卡 Void 应拒绝")
+	} else if ae, ok := model.AsError(err); !ok || ae.Code != model.CodeArchiveConflict {
+		t.Fatalf("期望 ARCHIVE_CONFLICT，实际 %v", err)
+	}
+	if mutated != 0 {
+		t.Fatalf("冲突拒绝不应触发 onMutate 回调，实际 %d", mutated)
+	}
+	evAfter, _ := os.ReadFile(filepath.Join(e.b.DataDir(), "events.jsonl"))
+	if string(evAfter) != string(evBefore) {
+		t.Fatalf("冲突拒绝不应写入事件日志")
+	}
+	if got, gotSHA, err := e.b.Get(task.ID); err != nil || got.Status != model.StatusReview || gotSHA != sha {
+		t.Fatalf("冲突拒绝后活跃任务不应被改写或移走：status=%v sha=%s err=%v", got, gotSHA, err)
+	}
+}
+
+func TestHookDoesNotGuessAfterIncompleteScan(t *testing.T) {
+	e := setup(t)
+	task := e.reviewTask("可读的卡")
+	sha := e.sha(task.ID)
+	broken := e.reviewTask("另一张卡")
+	writeFile(t, e.activePath(broken.ID), "invalid")
+	reject := e.b.RejectForHook(t.Context(), "personal", e.personal, "", "补充")
+	if reject.Rejected || !strings.Contains(reject.Message, "未执行打回") || strings.Contains(reject.Message, broken.ID) {
+		t.Fatalf("列表不完整时不得自动打回或泄露损坏卡信息：%s", reject.Message)
+	}
+	out := e.b.AcceptForHook(t.Context(), "personal", e.personal, "", false)
+	if out.Accepted || !strings.Contains(out.Message, "未执行归档") || strings.Contains(out.Message, broken.ID) {
+		t.Fatalf("不能根据不完整的列表选卡或泄露损坏卡的编号：%+v", out)
+	}
+	if e.sha(task.ID) != sha || len(e.eventsOf()) != 0 {
+		t.Fatal("不完整扫描不应修改任务或写事件")
+	}
+	if out := e.b.AcceptForHook(t.Context(), "personal", e.personal, task.ID, false); !out.Accepted {
+		t.Fatal("显式指定有效的编号仍应能验收", out)
+	}
+}
+
+func TestHookRechecksProjectZone(t *testing.T) {
+	for _, kind := range []string{"禁区", "跨区软链"} {
+		t.Run(kind, func(t *testing.T) {
+			e := setup(t)
+			task := e.reviewTask("不可回显的标题")
+			sha := e.sha(task.ID)
+			parent := filepath.Dir(e.personal)
+			if kind == "禁区" {
+				e.zone("personal").DenyRoots = []string{e.personal}
+			} else {
+				if err := os.Rename(e.personal, e.personal+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(e.work, e.personal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			anonymous := e.b.AcceptForHook(t.Context(), "personal", parent, "", false)
+			if anonymous.Accepted || strings.Contains(anonymous.Message, task.ID) {
+				t.Error("不应列出已越区的卡", anonymous)
+			}
+			reject := e.b.RejectForHook(t.Context(), "personal", parent, task.ID, "补充")
+			if reject.Rejected || !strings.Contains(reject.Message, "未在当前分区找到") || strings.Contains(reject.Message, task.Title) {
+				t.Error("不得回显或打回已越区的任务", reject)
+			}
+			explicit := e.b.AcceptForHook(t.Context(), "personal", parent, task.ID, false)
+			if explicit.Accepted || !strings.Contains(explicit.Message, "未在当前分区找到") || strings.Contains(explicit.Message, task.Title) {
+				t.Fatal("不得回显或验收已越区的任务", explicit)
+			}
+			if e.sha(task.ID) != sha || len(e.eventsOf()) != 0 {
+				t.Fatal("分区复核失败应保留原卡且不写事件")
+			}
+		})
+	}
+}
+
+func TestRelayRejectsPausedDuplicate(t *testing.T) {
+	e := setup(t)
+	task := e.reviewTask("待接力")
+	body := e.read(filepath.Join(store.DirTasks, task.ID+".md"))
+	sha := e.sha(task.ID)
+	if err := e.b.Pause(task.ID, sha, "待核对", "核对后"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, e.activePath(task.ID), body)
+	paused := filepath.Join(store.DirArchivePaused, task.ID+".md")
+	before, counter, events := e.read(paused), e.read("counter.txt"), len(e.eventsOf())
+	e.b.SetOnMutate(func() { t.Error("冲突不应触发通知") })
+	_, err := e.b.AcceptWithFollowUp(task.ID, sha, &FollowUpInput{Title: "下一阶段"})
+	wantCode(t, err, model.CodeArchiveConflict)
+	if e.read(paused) != before || e.sha(task.ID) != sha || e.read("counter.txt") != counter || len(e.eventsOf()) != events {
+		t.Fatal("接力冲突不能改动双份源卡、计数器或事件")
+	}
+	if _, err := os.Stat(filepath.Join(e.b.DataDir(), store.DirArchiveDone, task.ID+".md")); !os.IsNotExist(err) {
+		t.Fatal("不应产生完成归档", err)
+	}
+}
+
+func TestAcceptForHookInvalidID(t *testing.T) {
+	e := setup(t)
+	out := e.b.AcceptForHook(t.Context(), "personal", e.personal, "T-000", false)
+	if out.Accepted || !strings.Contains(out.Message, "未在当前分区找到可验收的任务 T-000") {
+		t.Fatalf("非法编号应拒绝并返回未找到提示：%+v", out)
+	}
 }

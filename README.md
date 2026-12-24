@@ -6,9 +6,13 @@
 - **跨平台任务书**：一份标准化任务书贴给任意支持 MCP 的 Agent，进度汇到同一块看板。
 - **干净**：核心是单二进制、纯终端界面，没有 HTML / WebView / Electron；macOS 另有可选的原生 SwiftUI App（免 99 美元公证，见 [macos/README.md](macos/README.md)）；数据是本地 Markdown 文件，不联网、不写遥测。
 
+**v1.6.0** 支持在对话里用 `通过：` 或 `通过 T-017` 验收任务。发送口令后会直接归档，请先核对产物。详见[聊天口令](#聊天口令)和[升级更新](#升级更新)。
+
+本版也包含 v1.5 的任务卡复用、菜单栏分组与[同组批量验收](macos/README.md#快速验收一组任务)。查看 [v1.5～v1.6 更新日志](CHANGELOG.md)。
+
 v1.4 新增长期主线与验收接力。按 `⌘⇧L` 打开主线抽屉，可以回看已归档阶段，或在验收时顺手创建下一张任务卡。主线本身不占用菜单栏提醒。
 
-核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）+ 一键托管接入（`enable` / `status` / `disable`）与 Hook 感知闭环（开场摘要、验收/打回自动通知、聊天口令打回）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
+核心引擎（MCP 服务 + 命令行 + 四列终端看板）+ 独立原生 Mac App（顶栏 Popover + 一体化四列看板主窗口 + 详情 Inspector + 历史归档只读视图 + 卡片右键与轻量编辑 + 产物 QuickLook 预览 + 开机自启）+ 一键托管接入（`enable` / `status` / `disable`）与 Hook 感知闭环（开场摘要、验收/打回自动通知、聊天口令验收与打回）。架构与设计详解见 [项目介绍](docs/项目介绍.md)，macOS 客户端构建与使用见 [macos/README.md](macos/README.md)。
 
 ## 闭环
 
@@ -29,20 +33,33 @@ v1.4 新增长期主线与验收接力。按 `⌘⇧L` 打开主线抽屉，可�
 需要 Go 1.24 或更高版本。
 
 ```sh
-go build -o agentboard ./cmd/agentboard
+go build -tags='' -o agentboard ./cmd/agentboard
 ```
 
 产物是一个单文件可执行程序，放到 `PATH` 里任意位置即可。macOS 与 Linux 的系统能力调用都已实现，但只在 macOS 上实测过。
 
 ### 升级更新
 
-已经克隆并安装过的用户，拉取最新代码后重编并同步一次接入配置即可（幂等，不覆盖手工配置，也不影响既有任务数据）：
+已经克隆并安装过的用户，在原仓库更新并重新构建。升级沿用原来的任务目录和配置，无需重新建卡。
 
 ```sh
-git pull
-bash macos/build.sh --install-cli   # 仅用 CLI/TUI 时改用：go build -o ~/.local/bin/agentboard ./cmd/agentboard
-agentboard enable                   # 幂等刷新各客户端 MCP 与 Hook 配置；先看计划可加 --dry-run
+# 在原克隆目录的 main 分支执行
+git pull --ff-only origin main
+bash macos/build.sh --install-cli
+"$HOME/.local/bin/agentboard" version
+"$HOME/.local/bin/agentboard" status
 ```
+
+仅使用 CLI、TUI 或 MCP 时，把上面的 `bash macos/build.sh --install-cli` 换成下列两行。原来安装在其他目录的用户请沿用原路径，确保客户端与终端指向同一份新程序。
+
+```sh
+mkdir -p "$HOME/.local/bin"
+go build -tags='' -o "$HOME/.local/bin/agentboard" ./cmd/agentboard
+```
+
+本版 `version` 应显示 `agentboard 1.6.0`。`status` 只检查现有接入。已有配置指向原安装路径时可直接使用。
+
+如需刷新受管配置，先用 `agentboard enable --dry-run` 预览，再运行 `agentboard enable`。两条命令都应沿用原来的 `--provider` 和 `--mcp-only` 选项。不指定平台时会探测所有支持的客户端，省略 `--mcp-only` 会同时安装 Hook。重复执行会保留手动配置。
 
 更新后重新打开 Mac App，并重启使用 AgentBoard 的 MCP 客户端。运行 `agentboard main ls` 确认 CLI 已支持主线。旧版可能无法读取带 `main_id` 或 `from_task_id` 的卡片，请同步升级各个入口。Codex 首次启用 Hook 需在会话里运行 `/hooks` 信任。
 
@@ -226,8 +243,22 @@ agentboard disable           # 需要时精准撤回受管配置
 - 自动探测 Claude Code / Codex / Antigravity / ZCode（支持 `$CLAUDE_CONFIG_DIR`、`$CODEX_HOME` 覆盖路径）；未安装的平台自动跳过，不替未装软件建目录。
 - **非破坏性编辑**：JSON 用局部路径改写，未触及的字段保持原始字节；Codex 的 `config.toml` 只追加/替换 `# BEGIN agentboard managed` 注释锚点块；检测到手工配置的同名 `agentboard` MCP 时保守跳过，绝不覆盖。
 - **绝不写入内置 Helper**：`.app/Contents/Helpers/` 内（含软链反查）或含 `app-api` 入口的二进制一律拒绝写进客户端配置。
-- **Hook 感知闭环**：接入后人在 App/终端验收或打回时，Agent 会话在下次发话（`UserPromptSubmit` / `PreInvocation`）自动收到通知；新会话开场（`SessionStart`）注入当前目录相关活跃卡摘要。在 Claude Code / Codex / ZCode 对话框里以 `打回：<原因>`（自动匹配当前目录唯一待验收卡）或 `打回 T-xxx：<原因>` 开头发送修改意见时，`UserPromptSubmit` Hook 会直接把该卡退回「进行中」并告知模型返工，免去二次打开看板填打回框（仅退回进行中，绝不自动结项）。Hook 进程 500ms 硬超时、零网络、无未读事件时零输出；分区外与禁区会话严格静默，绝不跨区泄密。Codex 首次启用需在会话里运行 `/hooks` 信任；ZCode 会在 `~/.zcode/cli/config.json` 中启用 `hooks.enabled: true` 并写入 `hooks.events`（保留用户显式设过的 `false`）。
+- **Hook 通知**。会话开始时，`SessionStart` 提供与当前目录有关的任务摘要。在 App 或终端上验收、打回后，下次发话时会收到通知。Hook 的处理预算为 500 毫秒。分区外或禁区内的会话保持静默。Codex 首次启用需在会话里运行 `/hooks` 信任。ZCode 会在 `~/.zcode/cli/config.json` 中启用 `hooks.enabled: true` 并写入 `hooks.events`，保留用户显式设过的 `false`。
 - 事件存于数据目录 `events.jsonl`（自动滚动裁剪），会话游标存于 `hook_cursors/`；两者都被 Mac App 的 FSEvent 白名单忽略，不触发多余刷新。
+
+### 聊天口令
+
+Claude Code、Codex 和 ZCode 启用 `UserPromptSubmit` 后，可在消息开头输入以下口令。Antigravity 的 `PreInvocation` 只接收通知，请在看板或终端验收。
+
+| 输入示例 | 结果 |
+|---|---|
+| `通过：` | 先找当前目录的待验收卡。没有时再找上级项目。只在匹配到唯一一张时归档，不会自动验收子目录的卡。 |
+| `通过 T-017` | 只验收当前分区的指定卡。`通过：T-017` 同样按编号处理。 |
+| `通过 T-017：继续整理下一章` | 验收指定卡，并把后半句留给 Agent。后续需求不会写进旧卡，也不会自动创建接力卡。 |
+| `通过：继续整理下一章` | 按目录匹配并验收。后续需求中如需提到其他卡，请在口令里明确写出要验收的编号。 |
+| `打回：缺少示例` 或 `打回 T-017：缺少示例` | 将匹配的待验收卡退回「进行中」，记录原因并通知 Agent 返工。 |
+
+**发送即生效，归档后不能撤销。** 全角、半角冒号均可。普通句子如「通过这个方法」不会触发验收。粘贴日志或讨论口令时，请在消息开头加说明，避免以口令开头。多卡或列表读取不完整时，请核对任务后明确指定编号。若有同号暂停副本，请先核对两份记录。
 
 ### 手工配置
 
@@ -256,14 +287,15 @@ Agent 通过本地 MCP 服务（stdio）读写任务。按你的 MCP 客户端�
 | 工具 | 必填 | 可选 | 作用 |
 |---|---|---|---|
 | `task_list` | `cwd`（固定分区下可省略） | `status` `owner` | 列出当前分区的活跃任务，返回 `id`、`status`、`progress`、`checklist`、`artifacts`、`sha256` 等 |
-| `task_upsert` | `cwd` | `task_id` `expected_sha256` `platform` `title` `next_step` `check_items` `add_artifacts` `checklist` `cross_session` `needs_review` `force_new` `note` `main_id` | 登记开工或上报进度；`task_id` 留空表示新建 |
+| `task_upsert` | `cwd` | `task_id` `expected_sha256` `platform` `title` `next_step` `check_items` `add_artifacts` `checklist` `cross_session` `needs_review` `force_new` `force_new_reason` `note` `main_id` | 登记开工或上报进度；`task_id` 留空表示新建 |
 | `task_submit_review` | `cwd` `task_id` `summary` `verification` | `platform` `artifacts` | 提交人工验收，任务转为「待验收」并交还用户；`platform` 省略时沿用登记开工时的平台 |
 | `task_get` | `task_id`（auto-zone 下另有 `cwd`） | 无 | 只读查询单个任务的完整详情：活跃、已暂停或已归档均可查，含目标、验收记录与最终结论（验收通过/已作废）；越区或不存在的编号一律 `TASK_NOT_FOUND` |
 
 - `task_list` 的 `main_lines` 只列当前分区推进中的主线，包含编号、标题和默认目录。`task_list` 和 `task_get` 按需返回 `main_id` 与 `main_title`。`task_get` 还能查到接力来源 `from_task_id`。
 - `task_upsert` 可在新建时指定 `main_id`，也可为未归属的活跃卡补绑。省略或留空保留原绑定，同值重复提交无副作用。改绑和解绑由人操作。异区、损坏或已完结的目标统一返回 `MAIN_NOT_FOUND`。
 - `SessionStart` 优先显示活跃任务。有余量时再提示最多两条相关主线，摘要最多 400 字。验收接力后，通知里会带上新卡编号。
-- **建卡门槛**：`task_id` 留空时，必须 `cross_session` 或 `needs_review` 为 `true`，否则返回 `{"action": "skipped", "reason": "一次性会话内小事不建卡"}`。同一项目目录已有活跃任务时默认也返回 `skipped` 并附候选列表防重复；确认属于另一项独立并行任务时可传 `force_new: true` 放行建新卡。
+- **建卡门槛**：`task_id` 留空时，必须 `cross_session` 或 `needs_review` 为 `true`，否则返回 `{"action": "skipped", "reason": "一次性会话内小事不建卡"}`。同一分区、同一目录已有活跃卡时，默认返回 `skipped` 并附候选。
+- **按交付物复用任务卡**。同一文档或功能的续改沿用原卡。核对候选后，只有独立并行的新交付物才同时传 `force_new: true` 和 `force_new_reason`。理由合并空白后须为 4–200 字，写入新卡验收记录。过短时返回候选，超长返回 `INVALID_FIELD`。首卡无需理由。
 - **防并发覆写**：`expected_sha256` 传 `task_list` 返回的 `sha256`，任务被改过就拒绝写入（`STALE_SHA256`）。
 - **只在新建时生效的字段**：`title` 只在新建时使用，上报进度不改标题；`check_items` 只用于更新已有任务，新建时传入会被拒绝（`INVALID_ARGUMENTS`）。
 - **产物路径**：相对项目目录或绝对路径都可以，文件必须已存在且位于项目目录内。
@@ -291,9 +323,9 @@ Agent 经 MCP 开工必须带 `platform`；人不带平台开工表示自己或�
 
 ## 设计边界
 
-- **MCP 不提供结项、打回、暂停、作废**，这些操作由人通过原生 App、命令行等入口完成。这是一道工作流闸门，不是操作系统级沙箱：拥有完整 Shell 权限的 Agent 理论上仍能改数据文件，改动会改变文件指纹，之后带旧 `expected_sha256` 的调用会被拒绝。
+- **MCP 不提供结项、打回、暂停、作废**，验收和打回可由人在 App、终端或支持口令的客户端发起。Hook 信任宿主传入的消息，不能验证输入者身份。这是一道工作流闸门，不是操作系统级沙箱：拥有完整 Shell 权限的 Agent 理论上仍能改数据文件，改动会改变文件指纹，之后带旧 `expected_sha256` 的调用会被拒绝。
 - **`accept` 不带 `--dialog` 时拒绝非交互终端**并要求输入任务编号；菜单栏入口带 `--dialog`，改弹 macOS 系统确认框，同样要人点确认。两者都防止脚本批量误批和手滑。
-- **并发安全**：编号在目录锁内按「编号文件与现有任务的最大值加一」分配；写入走临时文件加原子重命名；归档先写目标并校验，再删源文件。普通归档或恢复中断时可能留下两份同编号的文件，后续写入与重试可清理残留。验收接力还会创建新卡。若提示 `ARCHIVE_CONFLICT`，请先核对源卡、归档和带相同 `from_task_id` 的下一步卡，避免重复建卡。
+- **并发安全**：编号在目录锁内按「编号文件与现有任务的最大值加一」分配；写入走临时文件加原子重命名；归档先写目标并校验，再删源文件。中断后若活跃任务与暂停归档出现同号副本，单卡验收、作废、批量验收和验收接力都会停止。验收接力还会创建新卡。若提示 `ARCHIVE_CONFLICT`，请先核对源卡、归档和带相同 `from_task_id` 的下一步卡，避免重复建卡。
 - 本工具独立运行，不读写也不同步任何其他看板或工作台文件。
 
 ## 测试
@@ -309,7 +341,7 @@ bash macos/Tests/run_tests.sh
 
 测试全部使用合成数据和临时目录，不碰真实剪贴板、不弹应用、不联网，也不读写真实的数据目录。
 
-自动化测试覆盖主线生命周期、同源接力防重、写入失败和删源失败、真实协议脱敏夹具、旧快照解码、文件监听与角标规则，也覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成、`app-api` 19 个操作与隔离边界，以及 v1.3 的一键接入（非破坏性 JSON/TOML 编辑、Helper 路径拦截、并发修改检测、干净卸载）与 Hook 感知（分区 fail-closed 静默、跨区不投递、路径前缀陷阱、游标防重投递、口令打回与损坏状态静默容错）。全部测试用临时目录与显式注入的主目录，不读写真实客户端配置。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
+自动化测试覆盖独立建卡理由、菜单栏分组、批量验收预检与中断恢复、主线生命周期、同源接力防重、写入失败和删源失败、真实协议脱敏夹具、旧快照解码、文件监听与角标规则，也覆盖状态机全矩阵、10 协程并发建卡零撞号、指纹校验、分区与符号链接拦截、MCP 协议与两种启动模式、命令行生命周期、看板按键与版面、产物路径解析与写后刷新回调、菜单栏文本生成、`app-api` 20 个操作与隔离边界，以及 v1.3 的一键接入（非破坏性 JSON/TOML 编辑、Helper 路径拦截、并发修改检测、干净卸载）与 Hook 感知（分区 fail-closed 静默、跨区不投递、路径前缀陷阱、游标防重投递、口令验收与打回、分区变更复核、并发事件与损坏游标保护）。全部测试用临时目录与显式注入的主目录，不读写真实客户端配置。命令行由管道驱动并指定终端判定结果，看板在进程内直接接收按键消息，都不依赖真实终端。
 
 下面几项是开发 M1 时在 macOS（Apple Silicon）上做的一次性人工验收，**脚本不在仓库里，记录不能从仓库复跑**：
 - 用临时脚本在伪终端里运行真实二进制，41 项检查通过：`accept` 的终端判定与编号确认、宽窄两种看板的渲染与按键、帮助、中文加空格路径的打回原因输入、验收与打回落盘。
@@ -342,14 +374,15 @@ agentboard/
 │   ├── mcp/               # stdio JSON-RPC 2.0 与四个工具
 │   ├── tui/               # 四列终端看板
 │   ├── bar/               # SwiftBar 菜单栏插件文本
-│   ├── appapi/            # 原生 Mac App 用的短命 JSON 协议层（19 个操作）
+│   ├── appapi/            # 原生 Mac App 用的短命 JSON 协议层（20 个操作）
 │   ├── setup/             # enable/disable/status：4 平台探测与非破坏性配置托管
 │   ├── events/            # events.jsonl 事件信箱与会话游标
-│   ├── hook/              # Hook 感知入口：分区 fail-closed、摘要、通知投递与口令打回
+│   ├── hook/              # Hook 感知入口：分区 fail-closed、摘要、通知投递与口令验收、打回
 │   ├── native/            # 打开文件、定位、剪贴板、刷新 SwiftBar
 │   └── version/           # 版本号，命令行与 MCP 共用
 ├── macos/                 # 可选独立原生 Mac App（AppKit + SwiftUI，纯 CLT 构建）
 ├── config.example.toml
+├── CHANGELOG.md           # 版本更新日志
 ├── LICENSE                # MIT License
 └── docs/                  # 项目介绍
 ```

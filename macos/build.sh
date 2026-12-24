@@ -51,7 +51,8 @@ go build -tags appapi -o "$BUILD/agentboard-helper" ./cmd/agentboard
 if [ "$INSTALL_CLI" -eq 1 ] || [ -e "$HOME/.local/bin/agentboard" ]; then
   echo "[构建] 公共 CLI/MCP（默认构建，不含 app-api）"
   mkdir -p "$HOME/.local/bin"
-  go build -o "$HOME/.local/bin/.agentboard.tmp.$$" ./cmd/agentboard
+  # 显式清空环境 GOFLAGS 传入的构建标签，防止把 Helper 的接口装进公共 CLI。
+  go build -tags='' -o "$HOME/.local/bin/.agentboard.tmp.$$" ./cmd/agentboard
   chmod 755 "$HOME/.local/bin/.agentboard.tmp.$$"
   mv -f "$HOME/.local/bin/.agentboard.tmp.$$" "$HOME/.local/bin/agentboard"
 fi

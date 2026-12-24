@@ -30,6 +30,36 @@ struct TaskGroup: Equatable {
     let tasks: [TaskItem]
 }
 
+enum PopoverLayoutMode: String, Equatable {
+    case auto, grouped, flat
+}
+
+struct ReviewCluster: Equatable, Identifiable {
+    let id: String
+    let title: String
+    let isMainLine: Bool
+    let tasks: [TaskItem]
+    let latestTask: TaskItem
+
+    var batchUnavailableReason: String? {
+        if tasks.count > 50 { return "单次最多验收 50 项，请先逐项处理" }
+        if tasks.contains(where: { $0.zone != latestTask.zone }) { return "不同分区的任务请逐项验收" }
+        return nil
+    }
+
+    var idPreview: String {
+        let prefix = tasks.prefix(4).map(\.id).joined(separator: "、")
+        return tasks.count > 4 ? "\(prefix) 等 \(tasks.count) 项" : prefix
+    }
+
+    /// 两次分组都已按编号排序。只认用户展开确认条时看见的那批编号和版本。
+    func matches(_ current: ReviewCluster) -> Bool {
+        id == current.id && tasks.elementsEqual(current.tasks) {
+            $0.id == $1.id && $0.sha256 == $1.sha256
+        }
+    }
+}
+
 struct KanbanColumn: Equatable {
     let title: String
     let status: String
@@ -75,6 +105,46 @@ enum BoardLogic {
         if !doing.isEmpty { out.append(TaskGroup(title: "进行中（\(doing.count)）", tasks: doing)) }
         if !todo.isEmpty { out.append(TaskGroup(title: "待开始（\(todo.count)）", tasks: todo)) }
         return out
+    }
+
+    static func popoverReviewClusters(_ tasks: [TaskItem]) -> [ReviewCluster] {
+        let reviews = tasks.filter { $0.status == BoardStatus.review }.sorted(by: idLess)
+        let buckets = Dictionary(grouping: reviews) { task in
+            task.mainId.isEmpty ? "dir:\(task.projectDir)" : "main:\(task.mainId)"
+        }
+        let dirs = Set(reviews.filter { $0.mainId.isEmpty }.map(\.projectDir))
+        let byName = Dictionary(grouping: dirs) { ($0 as NSString).lastPathComponent }
+        return buckets.compactMap { key, members -> ReviewCluster? in
+            guard let latest = members.last else { return nil }
+            let main = !latest.mainId.isEmpty
+            let title: String
+            if main {
+                title = members.last(where: { !$0.mainTitle.isEmpty })?.mainTitle ?? latest.mainId
+            } else {
+                let path = latest.projectDir as NSString
+                let leaf = path.lastPathComponent
+                let parent = (path.deletingLastPathComponent as NSString).lastPathComponent
+                if leaf.isEmpty {
+                    title = "未归类目录"
+                } else if (byName[leaf]?.count ?? 0) > 1, !parent.isEmpty, parent != "/" {
+                    title = "\(parent)/\(leaf)"
+                } else {
+                    title = leaf
+                }
+            }
+            return ReviewCluster(id: key, title: title, isMainLine: main, tasks: members, latestTask: latest)
+        }.sorted {
+            if $0.latestTask.id == $1.latestTask.id { return $0.id < $1.id }
+            return idLess($1.latestTask, $0.latestTask)
+        }
+    }
+
+    static func effectiveGrouped(mode: PopoverLayoutMode, reviewTasks: [TaskItem], clusters: [ReviewCluster]) -> Bool {
+        switch mode {
+        case .grouped: return true
+        case .flat: return false
+        case .auto: return reviewTasks.count > 4 && clusters.contains { $0.tasks.count >= 2 }
+        }
     }
 
     /// 主窗口四列：待开始 / 进行中 / 待验收 / 已暂停。

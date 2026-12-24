@@ -68,7 +68,7 @@ struct ToolbarIconButton: View {
     var isActive: Bool = false
     var isDisabled: Bool = false
     let action: () -> Void
-    @StateObject private var hover = HoverModel()
+    @SwiftUI.StateObject private var hover = HoverModel()
 
     var body: some View {
         Button(action: action) {
@@ -106,7 +106,7 @@ struct ToolbarPrimaryButton: View {
     let systemImage: String
     let helpText: String
     let action: () -> Void
-    @StateObject private var hover = HoverModel()
+    @SwiftUI.StateObject private var hover = HoverModel()
 
     var body: some View {
         Button(action: action) {
@@ -135,7 +135,7 @@ struct ToolbarFilterMenu: View {
     let isFiltered: Bool
     let options: [(label: String, value: String)]
     @Binding var selection: String
-    @StateObject private var hover = HoverModel()
+    @SwiftUI.StateObject private var hover = HoverModel()
 
     var body: some View {
         Menu {

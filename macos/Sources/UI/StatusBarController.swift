@@ -11,7 +11,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private let store: BoardStore
     private let loginItem: LoginItemManager
-    /// 所有关闭路径统一复位内联验收/打回草稿。
+    /// 保留会话内的布局偏好，所有关闭路径统一清理单卡输入与批量确认。
     private let popoverDraft = InlineActionDraft()
     private var globalMonitor: Any?
     private var localMonitor: Any?
@@ -68,8 +68,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.action = #selector(togglePopover(_:))
         }
         store.onStateChange = { [weak self] in
-            self?.updateBadge()
-            self?.updatePopoverSize()
+            guard let self else { return }
+            // 在下一帧之前撤销失效的确认，包括连续刷新时被界面合并的中间快照。
+            if self.popoverDraft.pendingBatch != nil {
+                if self.store.loadError != nil {
+                    self.popoverDraft.cancelBatchAccept()
+                } else {
+                    self.popoverDraft.validateBatch(self.store.snapshot?.tasks ?? [])
+                }
+            }
+            self.updateBadge()
+            self.updatePopoverSize()
         }
         updateBadge()
         updatePopoverSize()
@@ -90,7 +99,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.toolTip = state.isError ? "AgentBoard 看板异常" : "AgentBoard"
     }
 
-    /// 空态兜底：活跃任务为 0 且无异常时给出紧凑基准高度，杜绝死白；其余交给内容自适应（SwiftUI 侧限幅 [260, 520]）。
+    /// 空态给出紧凑基准高度，其余按内容自适应，SwiftUI 限制正文 396pt、总高 520pt。
     /// 注意 sizingOptions 会在布局时以内容理想尺寸回写 preferredContentSize，这里的赋值是首帧前的兜底。
     func updatePopoverSize() {
         let snap = store.snapshot

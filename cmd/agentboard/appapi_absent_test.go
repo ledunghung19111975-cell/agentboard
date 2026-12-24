@@ -3,12 +3,18 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	"agentboard/internal/board"
 )
 
 // 公共 CLI/MCP 二进制（默认构建）不得带 app-api 子命令，也不得在 usage 中提及它。
 func TestAppAPINotInPublicBuild(t *testing.T) {
+	if _, ok := reflect.TypeOf((*board.Board)(nil)).MethodByName("BatchAccept"); ok {
+		t.Error("默认构建不应带批量验收方法，含反射元数据")
+	}
 	if _, ok := commands["app-api"]; ok {
 		t.Fatal("默认构建不应注册 app-api 命令")
 	}

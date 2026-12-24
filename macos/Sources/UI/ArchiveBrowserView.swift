@@ -51,7 +51,7 @@ final class ArchiveBrowserState: ObservableObject {
 struct ArchiveBrowserView: View {
     @ObservedObject var store: BoardStore
     var onClose: () -> Void
-    @StateObject private var browser = ArchiveBrowserState()
+    @SwiftUI.StateObject private var browser = ArchiveBrowserState()
     @FocusState private var searchFocused: Bool
     /// 列表焦点：持有后键盘上下键才走 onMoveCommand 移动选中行。
     @FocusState private var listFocused: Bool

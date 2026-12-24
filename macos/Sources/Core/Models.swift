@@ -114,6 +114,16 @@ struct ArchivedListResult: Codable, Equatable {
     let warnings: [String]
 }
 
+struct BatchAcceptResult: Decodable, Sendable {
+    let acceptedIds: [String]
+    let count: Int
+
+    enum CodingKeys: String, CodingKey {
+        case acceptedIds = "accepted_ids"
+        case count
+    }
+}
+
 struct SimpleResult: Codable, Equatable {
     let id: String
     let status: String

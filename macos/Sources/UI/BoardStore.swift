@@ -265,6 +265,15 @@ final class BoardStore: ObservableObject {
         })
     }
 
+    func batchAcceptTasks(_ tasks: [TaskItem], completion: ((Bool) -> Void)? = nil) {
+        let items = tasks.map { ["id": $0.id, "expected_sha256": $0.sha256] }
+        performMutation("batch_accept", params: ["items": items], as: BatchAcceptResult.self, onSuccess: { [weak self] result in
+            self?.setNotice("已批量验收通过 \(result.count) 项")
+            self?.onStateChange?()
+            completion?(true)
+        }, onFailure: { _ in completion?(false) })
+    }
+
     func setTaskMain(id: String, sha: String, mainId: String) {
         let params = ["id": id, "expected_sha256": sha, "main_id": mainId]
         performMutation("set_main", params: params, as: TaskItem.self, onSuccess: { [weak self] item in

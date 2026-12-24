@@ -817,7 +817,15 @@ func TestNormalizeArtifact(t *testing.T) {
 }
 
 func TestLexicalPath(t *testing.T) {
-	root := t.TempDir()
+	// 显式构造临时目录别名，不依赖系统临时目录本身是否为软链。
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "alias")
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Fatal(err)
+	}
 	personal := filepath.Join(root, "personal")
 	work := filepath.Join(root, "work")
 	mid := filepath.Join(personal, "中间目录")
@@ -849,7 +857,7 @@ func TestLexicalPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 这里没有项目内软链，最深的软链分量是系统级的 /var，字面位置就是输入本身。
+	// 这里没有项目内软链，最深的软链分量是临时目录别名。
 	if got := LexicalPath(plain); got != plain || plain == rplain {
 		t.Errorf("字面位置应保持输入形式：%q（真实 %q）", got, rplain)
 	}

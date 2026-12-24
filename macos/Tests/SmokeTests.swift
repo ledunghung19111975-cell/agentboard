@@ -33,17 +33,18 @@ func loadEnvelope<T: Decodable>(_ name: String, as type: T.Type) throws -> T {
 }
 
 func mkTask(_ id: String, _ title: String, _ status: String, owner: String = "用户", zone: String = "personal",
-            platform: String = "", goal: String? = nil, next: String = "", progress: Int = 0, artifacts: [String] = []) -> TaskItem {
-    TaskItem(id: id, title: title, zone: zone, projectDir: "/opt/example/Projects/demo", status: status,
+            platform: String = "", goal: String? = nil, next: String = "", progress: Int = 0, artifacts: [String] = [],
+            dir: String = "/opt/example/Projects/demo", main: String = "", mainTitle: String = "", sha: String? = nil) -> TaskItem {
+    TaskItem(id: id, title: title, zone: zone, projectDir: dir, status: status,
              owner: owner, platform: platform, next: next, created: "2026-12-21", updated: "2026-12-21",
              artifacts: artifacts, voided: false, pausedReason: "", resumeWhen: "", goal: goal ?? "目标 \(title)",
              checklist: [], checklistExtra: [], reviewLog: [], extraSections: [], preamble: "",
-             sha256: "sha-\(id)", brief: "【任务书】\(id)", progressDone: progress, progressTotal: 2,
-             latestReviewNote: "")
+             sha256: sha ?? "sha-\(id)", brief: "【任务书】\(id)", progressDone: progress, progressTotal: 2,
+             latestReviewNote: "", mainId: main, mainTitle: mainTitle)
 }
 
 func mkSnapshot(_ tasks: [TaskItem]) -> Snapshot {
-    Snapshot(version: "0.1.0", dataDir: "/opt/example/data", configPath: "/opt/example/config.toml",
+    Snapshot(version: "1.6.0", dataDir: "/opt/example/data", configPath: "/opt/example/config.toml",
              configExists: true, zones: [], tasks: tasks, warnings: [])
 }
 
@@ -51,7 +52,7 @@ func testModelsFromRealFixtures() async {
     print("== 脱敏 app-api 输出夹具解码 ==")
     do {
         let snap = try loadEnvelope("snapshot.json", as: Snapshot.self)
-        expect(snap.version == "0.1.0" && snap.configExists && snap.zones.count == 1, "snapshot 元信息")
+        expect(snap.version == "1.6.0" && snap.configExists && snap.zones.count == 1, "snapshot 元信息")
         expect(snap.tasks.count == 2, "snapshot 应有 2 个任务", "实际 \(snap.tasks.count)")
         if let t1 = snap.tasks.first(where: { $0.id == "T-001" }) {
             expect(t1.status == "待验收" && t1.owner == "用户" && t1.platform == "Codex", "T-001 状态与平台")
@@ -99,6 +100,8 @@ func testModelsFromRealFixtures() async {
         expect(artRes.path == "/opt/example/demo/报告 最终.md", "ResolveArtifactResult 解码")
         let simpleRes = try JSONDecoder().decode(SimpleResult.self, from: Data(#"{"id":"T-001","status":"已完成","voided":true}"#.utf8))
         expect(simpleRes.id == "T-001" && simpleRes.status == "已完成" && simpleRes.voided == true, "SimpleResult 解码")
+        let batch = try JSONDecoder().decode(BatchAcceptResult.self, from: Data(#"{"accepted_ids":["T-026","T-027"],"count":2}"#.utf8))
+        expect(batch.acceptedIds == ["T-026", "T-027"] && batch.count == 2, "BatchAcceptResult 解码")
 
         // list_archived：真实输出夹具（已脱敏），含已验收与已作废两类归档。
         let archived = try loadEnvelope("archived_list.json", as: ArchivedListResult.self)
@@ -194,6 +197,52 @@ func testGroupsColumnsFilter() {
         let hit = BoardLogic.filter(tasks, zone: t.zone, owner: t.owner, query: t.id)
         expect(hit.contains(where: { $0.id == t.id }), "按完整字段筛选能找回 \(t.id)")
     }
+}
+
+func testReviewClusters() {
+    print("== 待验收分组、手动布局与批量确认快照 ==")
+    let a = mkTask("T-1000", "最新版", BoardStatus.review, dir: "/a", main: "M-001")
+    let b = mkTask("T-099", "初版", BoardStatus.review, dir: "/b", main: "M-001", mainTitle: "迭代")
+    let c = mkTask("T-012", "设计", BoardStatus.review, dir: "/设计/流程图")
+    let d = mkTask("T-999", "实现", BoardStatus.review, dir: "/产品/流程图")
+    let e = mkTask("T-002", "起点", BoardStatus.review, dir: "/设计/流程图")
+    let f = mkTask("T-004", "其他", BoardStatus.review, dir: "")
+    let g = mkTask("T-009", "独立主线", BoardStatus.review, main: "M-002")
+    let reviews = [a, c, b, g, d, f, e]
+    let clusters = BoardLogic.popoverReviewClusters(reviews + [mkTask("T-998", "进行中", BoardStatus.doing)])
+    expect(clusters.map(\.id) == ["main:M-001", "dir:/产品/流程图", "dir:/设计/流程图", "main:M-002", "dir:"],
+           "主线跨目录、目录独立分组，组间按最大编号数值降序")
+    expect(clusters.map(\.title) == ["迭代", "产品/流程图", "设计/流程图", "M-002", "未归类目录"],
+           "同名目录消歧、主线标题及空路径兜底")
+    expect(clusters.first?.tasks == [b, a] && clusters.first?.latestTask == a && clusters.first?.isMainLine == true &&
+           clusters.first(where: { $0.title == "设计/流程图" })?.tasks == [e, c], "组内升序、最新卡与主线标识")
+    expect(clusters == BoardLogic.popoverReviewClusters(reviews.reversed()), "分组与输入顺序无关")
+    let tie = BoardLogic.popoverReviewClusters([g, mkTask(g.id, "同号", BoardStatus.review, dir: "/demo")])
+    expect(tie.map(\.id) == ["dir:/demo", "main:M-002"], "组间最新编号相同时按分组键升序")
+    func grouped(_ mode: PopoverLayoutMode, _ tasks: [TaskItem]) -> Bool {
+        BoardLogic.effectiveGrouped(mode: mode, reviewTasks: tasks, clusters: BoardLogic.popoverReviewClusters(tasks))
+    }
+    expect((0...4).allSatisfy { !grouped(.auto, Array(reviews.prefix($0))) }, "自动布局至多四张保持平铺")
+    expect(!grouped(.auto, [a, c, d, f, g]), "自动布局超过四张但各组只有一张仍平铺")
+    expect(grouped(.auto, [a, b, c, d, f]), "五张且存在同组时自动折叠")
+    expect(!grouped(.flat, reviews) && grouped(.grouped, [a, b]), "手动平铺和分组覆盖自动判定")
+    guard let frozen = clusters.first else { expect(false, "缺少分组"); return }
+    func matches(_ tasks: [TaskItem]) -> Bool {
+        BoardLogic.popoverReviewClusters(tasks).contains(where: frozen.matches)
+    }
+    let updated = mkTask(a.id, a.title, a.status, dir: a.projectDir, main: a.mainId, sha: "新指纹")
+    let added = mkTask("T-007", "新增", BoardStatus.review, main: a.mainId)
+    expect(matches([b, a, f]) && !matches([b, updated]), "无关变化保留确认，任一指纹变动撤销")
+    expect(!matches([a]) && !matches([a, b, added]) && !matches([added, b]) && !matches([]),
+           "成员减少、增加、同数替换和整组消失均撤销确认")
+    let many = (1...51).map { mkTask(String(format: "T-%03d", $0), "任务", BoardStatus.review) }
+    let large = BoardLogic.popoverReviewClusters(many).first
+    expect(frozen.idPreview == "T-099、T-1000" && large?.idPreview == "T-001、T-002、T-003、T-004 等 51 项",
+           "确认预览最多四个编号并展示总数")
+    expect(large?.batchUnavailableReason != nil && BoardLogic.popoverReviewClusters(Array(many.prefix(50))).first?.batchUnavailableReason == nil,
+           "单组超过五十项不提供全过")
+    let otherZone = mkTask("T-009", "遗留分区", BoardStatus.review, zone: "work")
+    expect(BoardLogic.popoverReviewClusters([many[0], otherZone]).first?.batchUnavailableReason != nil, "同路径跨区旧卡不能一起验收")
 }
 
 func testPopoverDismissPolicy() {
@@ -377,17 +426,24 @@ func testEngineClient() async {
     // 超时 SIGKILL 升级：脚本忽略 SIGTERM，必须 0.5s 后升级 SIGKILL 并完成回收。
     let pidFile = "\(dir)/sigkill.pid"
     let stubbornScript = "\(dir)/stubborn.sh"
-    try? writeScript(stubbornScript, "#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile)'\nwhile true; do sleep 1; done\n")
+    do {
+        try writeScript(stubbornScript, "#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile)'\nwhile true; do sleep 1; done\n")
+    } catch {
+        expect(false, "创建忽略 SIGTERM 的测试脚本", "\(error)")
+        return
+    }
     setenv("AGENTBOARD_BIN", stubbornScript, 1)
     let start = Date()
     do {
-        _ = try await EngineClient(timeout: 0.4).request(op: "snapshot", as: Snapshot.self)
+        // 给冷启动的 shell 留出安装信号处理和写入 PID 的时间，仍要求 3 秒内返回。
+        _ = try await EngineClient(timeout: 1.5).request(op: "snapshot", as: Snapshot.self)
         expect(false, "忽略 SIGTERM 的子进程超时应抛错")
     } catch let e as AppError {
         let elapsed = Date().timeIntervalSince(start)
         expect(e.code == "TIMEOUT" && elapsed < 3, "超时返回 TIMEOUT 且不卡死", "code=\(e.code) elapsed=\(elapsed)")
         let pidText = (try? String(contentsOfFile: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let pid = pid_t(pidText) ?? -1
+        expect(pid > 0, "子进程已忽略 SIGTERM 并写入有效 PID", "pid=\(pid)")
         var alive = pid > 0 && kill(pid, 0) == 0
         for _ in 0..<40 where alive {
             usleep(50_000)
@@ -436,6 +492,7 @@ enum SmokeTestMain {
         await testModelsFromRealFixtures()
         testBadgeFiveStates()
         testGroupsColumnsFilter()
+        testReviewClusters()
         testPopoverDismissPolicy()
         testWatchFilter()
         testSnapshotGate()

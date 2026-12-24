@@ -4,7 +4,7 @@ struct MainLineEditorSheet: View {
     @ObservedObject var store: BoardStore
     @ObservedObject var state: KanbanFilterState
     let mode: MainEditorMode
-    @StateObject private var draft = NewTaskDraft()
+    @SwiftUI.StateObject private var draft = NewTaskDraft()
 
     private var editing: MainLineInfo? {
         if case .edit(let main) = mode { return main }

@@ -253,16 +253,15 @@ func CursorFilePath(dataDir, provider, sessionID string) string {
 	return filepath.Join(dataDir, cursorDir, name)
 }
 
-// ReadCursor 读取会话已消费的最大 seq。文件不存在或内容损坏返回 fs.ErrNotExist，
-// 读方按未消费自行决定初始化策略。
+// ReadCursor 只在文件缺失时返回 fs.ErrNotExist。损坏的游标不能触发新会话初始化。
 func ReadCursor(path string) (int64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return initialSeq, err
 	}
 	v, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil {
-		return initialSeq, fs.ErrNotExist
+	if err != nil || v < initialSeq {
+		return initialSeq, errors.New("无效的会话游标")
 	}
 	return v, nil
 }
